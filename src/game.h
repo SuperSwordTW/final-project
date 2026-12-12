@@ -2,6 +2,7 @@
 #define GAME_H
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -72,8 +73,10 @@ class Enemy : public Character {
 private:
     int slowness = 0; // Speed used while slowed, 0 = not slowed
     int reward;
+    int spawn = 0;    // index of the corner spawn point it came from (0..3)
+    int id = -1;      // unique per game, so the renderer can follow it from one tick to the next
 public:
-    Enemy(int health, int r, int c, int speed, int reward = 2);
+    Enemy(int health, int r, int c, int speed, int reward = 2, int spawn = 0);
     std::pair<int, int> getPos() const;
     bool hurt(int damage); // 1 Alive, 0 Dead
     void slow(int amount);
@@ -81,6 +84,9 @@ public:
     bool isSlowed() const;
     int getSpeed() const;
     int getReward() const { return reward; }
+    int getSpawn() const { return spawn; }
+    int getId() const { return id; }
+    void setId(int newId) { id = newId; }
 };
 
 class Item {
@@ -101,7 +107,11 @@ public:
     bool inRange(const Enemy& target) const;
     int distTo(const Enemy& target) const;
     std::pair<int, int> getPos() const { return {x, y}; }
+    void setPos(int r, int c) { x = r; y = c; }
     std::string getName() const { return name; }
+    int getRange() const { return attackDist; }
+    // A copy of this item (keeping its kind, upgrade and cooldown), used when it is moved
+    virtual std::shared_ptr<Item> clone() const = 0;
     //virtual bool upgrade(); // TODO
 };
 
@@ -119,6 +129,7 @@ public:
     std::vector<int> act(std::vector<Enemy>& enemies);
     // Indices of the enemies one volley hits, one entry per bullet
     virtual std::vector<int> pickTargets(const std::vector<Enemy>& enemies) const;
+    std::shared_ptr<Item> clone() const { return std::make_shared<Turret>(*this); }
 };
 
 // Sniper: very long range and a huge single hit, but a slow reload.
@@ -128,6 +139,7 @@ class Sniper : public Turret {
 public:
     Sniper(std::string name, int r, int c, int attackDist, int damage, int attackCoolDown) : Turret(name, r, c, attackDist, damage, attackCoolDown) {}
     std::vector<int> pickTargets(const std::vector<Enemy>& enemies) const;
+    std::shared_ptr<Item> clone() const { return std::make_shared<Sniper>(*this); }
 };
 
 // LMG: short range, weak bullets, but it fires a burst of `bullets` every tick.
@@ -140,6 +152,7 @@ private:
 public:
     LMG(std::string name, int r, int c, int attackDist, int damage, int attackCoolDown, int bullets);
     std::vector<int> pickTargets(const std::vector<Enemy>& enemies) const;
+    std::shared_ptr<Item> clone() const { return std::make_shared<LMG>(*this); }
 };
 
 class Chain : public Item {
@@ -149,6 +162,7 @@ protected:
 public:
     Chain(std::string name, int r, int c, int attackDist, int slowAmount): Item(name, r, c, attackDist), slowAmount(slowAmount) {}
     virtual bool attack(Enemy& target) const;
+    std::shared_ptr<Item> clone() const { return std::make_shared<Chain>(*this); }
 };
 
 // Electric Fence: a chain upgrade. Like a chain it slows every enemy in range,
@@ -160,6 +174,7 @@ private:
 public:
     ElectricFence(std::string name, int r, int c, int attackDist, int slowAmount, int damage = 1): Chain(name, r, c, attackDist, slowAmount), damage(damage) {}
     bool attack(Enemy& target) const;
+    std::shared_ptr<Item> clone() const { return std::make_shared<ElectricFence>(*this); }
 };
 
 
@@ -170,7 +185,7 @@ const int TURRET_RANGE = 3; // Manhattan distance
 const int TURRET_DAMAGE = 1;
 const int TURRET_COOLDOWN = 1; // ticks between shots
 // Sniper upgrade: long range, one big hit on the toughest enemy, slow reload
-const int SNIPER_RANGE = 8;
+const int SNIPER_RANGE = 6;
 const int SNIPER_DAMAGE = 12;
 const int SNIPER_COOLDOWN = 8;
 // LMG upgrade: short range, a burst of weak bullets every tick
@@ -178,10 +193,10 @@ const int LMG_RANGE = 3;
 const int LMG_DAMAGE = 1;
 const int LMG_COOLDOWN = 1;
 const int LMG_BULLETS = 3;
-const int CHAIN_RANGE = 3; // Manhattan distance
+const int CHAIN_RANGE = 2; // Manhattan distance
 const int CHAIN_SLOW = 2;
 // Electric Fence upgrade: a stronger slow plus a shock every tick to everyone in range
-const int FENCE_RANGE = 3;
+const int FENCE_RANGE = 2;
 const int FENCE_SLOW = 3;
 const int FENCE_DAMAGE = 1;
 // Percentage of an item's cost given back when it is broken
@@ -189,6 +204,16 @@ const int BREAK_REFUND_PERCENT = 80;
 // No turret / chain may be built within this many cells of an enemy spawn point
 // (counting diagonals, so radius 2 keeps a 5x5 square around each spawn clear)
 const int SPAWN_SAFE_RADIUS = 4;
+// After an item is moved, that item can't be moved again for this many ticks (100 ms each).
+// Every item has its own cooldown, so other items can still be moved.
+const int MOVE_COOLDOWN = 50;
+// Item cap: how many turrets / chains (built or queued) may be on the map at once.
+// It starts at ITEM_CAP_START; each expansion adds ITEM_CAP_STEP slots. The n-th expansion
+// costs n * ITEM_CAP_FEE_STEP (10, 20, ..., 100), up to ITEM_CAP_MAX_EXPANSIONS expansions.
+const int ITEM_CAP_START = 10;
+const int ITEM_CAP_STEP = 5;
+const int ITEM_CAP_FEE_STEP = 20;
+const int ITEM_CAP_MAX_EXPANSIONS = 20;
 // tick wraps at this value
 const int TICK_CYCLE = 2520;
 // Maze shifting (Origin Shift): how often a shift starts, how many origin moves it makes,
@@ -232,17 +257,17 @@ const int SHIFT_EFFECT_TICKS = 6;
 
 const int LEVEL_SPAWN_POINT[3] = {0, 1, 3};
 const int LEVEL_ENEMIES_COUNT[3] = {15, 30, 60};
-const int LEVEL_SPEED[3] = {5, 3, 2};
-const int LEVEL_HEALTH[3] = {20, 30, 45};
+const int LEVEL_SPEED[3] = {7, 6, 5};
+const int LEVEL_HEALTH[3] = {20, 30, 40};
 const int LEVEL_SPAWN_RATE = 20; // ticks between two spawns in the story levels
 // Infinity mode: the first 3 levels match the story, after that every level gets
 // INFINITY_EXTRA_ENEMIES more enemies, INFINITY_HEALTH_GROWTH percent more health
 // and a faster spawn rate (down to INFINITY_MIN_SPAWN_RATE). Enemies never get faster
 // than speed 2, so chains can still slow them.
-const int INFINITY_EXTRA_ENEMIES = 15;
-const int INFINITY_HEALTH_GROWTH = 20; // percent per level
-const int INFINITY_MIN_SPEED = 2;
-const int INFINITY_MIN_SPAWN_RATE = 8;
+const int INFINITY_EXTRA_ENEMIES = 5;
+const int INFINITY_HEALTH_GROWTH = 30; // percent per level
+const int INFINITY_MIN_SPEED = 3;
+const int INFINITY_MIN_SPAWN_RATE = 4;
 
 class Game {
 private:
@@ -278,7 +303,12 @@ private:
     Player player;                 // the builder, starts on the core
     int tick = 0; // Game tick, use to control enemy flow
     int money = 0;
+    int capExpansions = 0; // how many times the item cap was expanded
+    // Per item cell: ticks until that item may be moved again. Only cells still
+    // cooling down are stored; it is kept by cell (not on the Item) so snapshots stay untouched.
+    std::map<std::pair<int, int>, int> moveCooldowns;
     int spawnedEnemyCnt = 0;
+    int nextEnemyId = 0;          // id given to the next enemy that spawns
     int coreHealth = CORE_HEALTH; // drops by 1 for every enemy that reaches the core
     bool gameOver = false;        // true once coreHealth hits 0: the game stops ticking
     bool won = false;             // true once the last level is cleared: the game stops ticking
@@ -334,7 +364,18 @@ public:
     bool canAfford(int kind) const { return money >= costOf(kind); }
     // Money given back for breaking a cell kind (TURRET or CHAIN), 0 for anything else
     int refundOf(int kind) const { return costOf(kind) * BREAK_REFUND_PERCENT / 100; }
+    // Item cap: built items and queued build orders both count towards it
+    int itemCount() const { return (int)items.size() + (int)player.getJobs().size(); }
+    int itemCap() const { return ITEM_CAP_START + capExpansions * ITEM_CAP_STEP; }
+    bool hasItemRoom() const { return itemCount() < itemCap(); }
+    bool capMaxed() const { return capExpansions >= ITEM_CAP_MAX_EXPANSIONS; }
+    int capExpandCost() const { return capMaxed() ? 0 : (capExpansions + 1) * ITEM_CAP_FEE_STEP; }
+    bool canExpandCap() const { return !capMaxed() && money >= capExpandCost(); }
+    bool expandCap(); // pay the fee and add ITEM_CAP_STEP slots
     bool breakItem(int r, int c); // remove a turret / chain right away, refunding part of its cost
+    // Move a built turret / chain (upgrades included) to another buildable wall, for free
+    bool moveItem(int fromR, int fromC, int toR, int toC);
+    int getMoveCooldown(int r, int c) const; // ticks left for the item on (r, c), 0 = it may move
     int upgradeCostOf(int upgrade) const;
     bool canUpgrade(int r, int c) const;                // a plain (not yet upgraded) turret or chain stands there
     bool canUpgradeTo(int r, int c, int upgrade) const; // ... and `upgrade` is one of its upgrades

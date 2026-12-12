@@ -1,703 +1,137 @@
-#include <ftxui/dom/elements.hpp>
-#include <ftxui/screen/screen.hpp>
-#include <ftxui/component/component.hpp>
-#include <ftxui/component/screen_interactive.hpp>
-#include <iostream>
+// Shifting Maze: a raylib front end for the game in game.h.
+// The game runs on its own thread (Game::loop() waits 100 ms per tick) and publishes a
+// snapshot after every tick; the window draws the newest snapshot at 60 FPS and tweens
+// between ticks (see Scene in render.h). Input never touches the game directly: it queues
+// orders that the game thread applies at the start of its next tick.
+
 #include <algorithm>
-#include <vector>
-#include <climits>
-#include <string>
-#include <random>
-#include <stack>
-#include <queue>
-#include <utility>
-#include <thread>
-#include <chrono>
-#include <mutex>
 #include <atomic>
-#include <memory>
-#include <deque>
+#include <cmath>
 #include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "raylib.h"
+#include "raymath.h"
 #include "game.h"
+#include "render.h"
+
 using namespace std;
 
-// Draw the turret attack animation on one cell: the firing turret gets a muzzle flash,
-// the enemy that was hit gets a red flash. Both fade out as the shot ages (-1 = no effect).
-// It changes the cell's colours before they are applied: in FTXUI the innermost
-// color()/bgcolor() wins, so wrapping an already coloured cell would have no visible effect.
-void renderAttackEffect(ftxui::Color& fg, ftxui::Color& bg, int muzzleAge, int hitAge) {
-    using namespace ftxui;
-    static const Color muzzleBg[ATTACK_EFFECT_TICKS] = {
-        Color::RGB(255, 230, 120), Color::RGB(200, 120, 30), Color::RGB(110, 55, 15),
-    };
-    static const Color hitBg[ATTACK_EFFECT_TICKS] = {
-        Color::RGB(220, 40, 40), Color::RGB(130, 25, 25), Color::RGB(60, 15, 20),
-    };
-    if (hitAge >= 0 && hitAge < ATTACK_EFFECT_TICKS)
-        bg = hitBg[hitAge];
-    if (muzzleAge >= 0 && muzzleAge < ATTACK_EFFECT_TICKS) {
-        bg = muzzleBg[muzzleAge];
-        if (muzzleAge == 0) fg = Color::RGB(40, 20, 0); // dark glyph on the bright flash
-    }
-}
+const int MAZE_ROWS = 41;
+const int MAZE_COLS = 41;
+const int START_MONEY = 30;
 
-// Draw the chain slowness animation on one cell: a chain that just slowed someone glows
-// icy blue and fades out (chainAge, -1 = no effect); a cell holding a slowed enemy gets a
-// frosty tint that shimmers between two shades every tick, for as long as it stays slowed.
-// Like renderAttackEffect, it changes the colours before they are applied.
-void renderSlowEffect(ftxui::Color& fg, ftxui::Color& bg, int chainAge, bool hasSlowedEnemy, int tick) {
-    using namespace ftxui;
-    static const Color chainBg[SLOW_EFFECT_TICKS] = {
-        Color::RGB(120, 220, 255), Color::RGB(50, 120, 170), Color::RGB(25, 55, 85),
-    };
-    static const Color frostBg[2] = { Color::RGB(25, 70, 110), Color::RGB(40, 100, 150) };
-    if (hasSlowedEnemy) {
-        fg = Color::RGB(170, 240, 255);
-        bg = frostBg[tick % 2];
-    }
-    if (chainAge >= 0 && chainAge < SLOW_EFFECT_TICKS) {
-        bg = chainBg[chainAge];
-        if (chainAge == 0) fg = Color::RGB(0, 30, 50); // dark glyph on the bright glow
-    }
-}
-
-// Draw the maze shift animation on one cell (shiftAge -1 = no effect).
-// A passage that was walled up flashes magenta as the new wall rises and settles into
-// a normal wall; a wall that was knocked down crumbles into rubble that fades into floor.
-// Like the other effects, it changes the glyph and colours before they are applied.
-void renderShiftEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                       int shiftAge, bool opened) {
-    using namespace ftxui;
-    if (shiftAge < 0 || shiftAge >= SHIFT_EFFECT_TICKS) return;
-    if (opened) {
-        static const string rubble[SHIFT_EFFECT_TICKS] = { "▓▓", "▒▒", "░░", "░ ", "· ", "· " };
-        static const Color dustFg[SHIFT_EFFECT_TICKS] = {
-            Color::RGB(255, 255, 255), Color::RGB(200, 220, 255), Color::RGB(150, 180, 240),
-            Color::RGB(100, 130, 200), Color::RGB(70, 90, 140), Color::RGB(45, 55, 85),
-        };
-        static const Color dustBg[SHIFT_EFFECT_TICKS] = {
-            Color::RGB(90, 140, 255), Color::RGB(60, 95, 180), Color::RGB(40, 60, 120),
-            Color::RGB(30, 40, 75), Color::RGB(22, 26, 45), Color::RGB(18, 18, 28),
-        };
-        if (glyph == "  ") glyph = rubble[shiftAge]; // keep an enemy that walked in visible
-        fg = dustFg[shiftAge];
-        bg = dustBg[shiftAge];
-    } else {
-        static const Color riseFg[SHIFT_EFFECT_TICKS] = {
-            Color::RGB(255, 255, 255), Color::RGB(255, 180, 255), Color::RGB(230, 140, 255),
-            Color::RGB(180, 140, 255), Color::RGB(130, 140, 255), Color::RGB(100, 140, 255),
-        };
-        static const Color riseBg[SHIFT_EFFECT_TICKS] = {
-            Color::RGB(220, 60, 220), Color::RGB(150, 40, 160), Color::RGB(95, 30, 110),
-            Color::RGB(55, 25, 70), Color::RGB(30, 20, 45), Color::RGB(18, 18, 28),
-        };
-        if (shiftAge == 0) glyph = "██"; // the wall slams in solid, then shows its lines
-        fg = riseFg[shiftAge];
-        bg = riseBg[shiftAge];
-    }
-    if (shiftAge < 2) isBold = true;
-}
-
-// Draw the Origin Shift on one cell while a maze shift is playing:
-// the origin itself is a pulsing magenta marker.
-// Like the other effects, it changes the glyph and colours before they are applied.
-void renderOriginEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                        const Game& game, int i, int j) {
-    using namespace ftxui;
-    if (!game.isShifting()) return;
-    const bool hasEnemy = glyph.rfind("●", 0) == 0;
-
-    if (game.getOrigin() == make_pair(i, j)) {
-        static const Color pulseBg[2] = { Color::RGB(230, 70, 230), Color::RGB(140, 40, 170) };
-        if (!hasEnemy) {
-            glyph = "◉ ";
-            fg = Color::RGB(255, 255, 255);
-        }
-        bg = pulseBg[game.getTick() % 2];
-        isBold = true;
-    }
-}
-
-// Draw an enemy's planned path on one cell (pathStep -1 = not on any path).
-// Only plain empty floor gets a dot, so enemies, walls and effects stay readable.
-// Every other step is lit and the lit steps swap every tick, so the line is dotted
-// and flickers / marches towards the core.
-void renderPathEffect(string& glyph, ftxui::Color& fg, int cell, int pathStep, int tick) {
-    using namespace ftxui;
-    if (pathStep < 0 || cell != Game::SPACE || glyph != "  ") return;
-    if ((pathStep + tick) % 2 == 0) {
-        glyph = "· ";
-        fg = Color::RGB(85, 85, 95); // soft gray dot
-    } else {
-        glyph = "· ";
-        fg = Color::RGB(45, 45, 55); // barely visible gray dot
-    }
-}
-
-// What the player is about to build and where the mouse is: drawn as a blueprint by render()
-struct BuildPreview {
-    int kind = Game::SPACE;         // Game::TURRET, Game::CHAIN, or Game::SPACE when not placing
-    pair<int, int> cell = {-1, -1}; // hovered maze cell, {-1, -1} when the mouse is off the maze
-    bool affordable = true;         // false when the player hasn't got enough money for the item
-    bool buildable = false;         // the hovered cell is a wall that isn't near a spawn point
-    bool breaking = false;          // true in break mode: the hovered item is marked for removal
-    pair<int, int> upgrading = {-1, -1}; // turret whose upgrade dialog is open, {-1, -1} if none
-};
-
-// Mark the turret whose upgrade dialog is open with a blinking gold background,
-// keeping its glyph. Like the other effects, it changes the colours before they are applied.
-void renderUpgradeSelection(ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                            int i, int j, const BuildPreview& preview, int tick) {
-    using namespace ftxui;
-    if (preview.upgrading != make_pair(i, j)) return;
-    fg = Color::RGB(40, 25, 0);
-    bg = tick % 4 < 2 ? Color::RGB(255, 210, 60) : Color::RGB(200, 150, 30);
-    isBold = true;
-}
-
-// Draw the break-mode marker on the hovered cell: a turret or chain keeps its glyph
-// on a red background (it is what will be removed); any other cell gets a red cross.
-// Like the other effects, it changes the colours before they are applied.
-void renderBreakPreview(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                        const vector<vector<int>>& maze, int i, int j, const BuildPreview& preview) {
-    using namespace ftxui;
-    if (!preview.breaking || preview.cell != make_pair(i, j)) return;
-    const int cell = maze[i][j];
-    if (cell == Game::TURRET || cell == Game::CHAIN) {
-        glyph = cell == Game::TURRET ? "▲ " : "∞ ";
-        fg = Color::RGB(255, 230, 230);
-        bg = Color::RGB(170, 30, 40);
-    } else {
-        glyph = "✕ ";
-        fg = Color::RGB(255, 90, 90);
-        bg = Color::RGB(70, 15, 20);
-    }
-    isBold = true;
-}
-
-// Range of the item a blueprint would build (Manhattan distance)
-int previewRange(int kind) {
-    return kind == Game::TURRET ? TURRET_RANGE : kind == Game::CHAIN ? CHAIN_RANGE : 0;
-}
-
-// Draw the build blueprint on one cell. On the hovered wall it shows a ghost of the item;
-// on a hovered cell that can't be built on it shows a red cross. Open floor within the
-// item's range gets a faint tint, so the player can see what the item would cover.
-// Like the other effects, it changes the colours before they are applied.
-void renderBlueprint(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                     const vector<vector<int>>& maze, int i, int j, const BuildPreview& preview) {
-    using namespace ftxui;
-    if (preview.kind == Game::SPACE || preview.cell.first < 0) return;
-    const auto [pr, pc] = preview.cell;
-    const bool valid = preview.buildable;
-
-    if (i == pr && j == pc) {
-        if (valid && !preview.affordable) {
-            glyph = "$ "; // a buildable wall, but not enough money
-            fg = Color::RGB(255, 90, 90);
-            bg = Color::RGB(70, 15, 20);
-        } else if (valid) {
-            glyph = preview.kind == Game::TURRET ? "▲ " : "∞ ";
-            fg = preview.kind == Game::TURRET ? Color::RGB(255, 190, 120) : Color::RGB(180, 240, 255);
-            bg = Color::RGB(30, 60, 130); // blueprint blue
-        } else {
-            glyph = "✕ ";
-            fg = Color::RGB(255, 90, 90);
-            bg = Color::RGB(70, 15, 20);
-        }
-        isBold = true;
-        return;
-    }
-
-    // Range tint only on plain floor, so enemies and effects stay readable
-    const bool plainFloor = glyph == "  " || glyph == "· "; // path dots count as floor
-    if (valid && preview.affordable && maze[i][j] == Game::SPACE && plainFloor &&
-        abs(i - pr) + abs(j - pc) <= previewRange(preview.kind)) {
-        bg = Color::RGB(22, 36, 70);
-    }
-}
-
-// What the builder looks like on one cell, gathered by render() from game.getPlayer()
-struct PlayerCellInfo {
-    int flightStep = -1;     // step along the planned flight still ahead, -1 = not on it
-    int trailAge = -1;       // 0 = just left this cell, -1 = not on the trail
-    int siteKind = -1;       // Game::TURRET / Game::CHAIN if a build is queued here, else -1
-    bool currentSite = false;// the site the player is working on right now
-    bool isPlayer = false;   // the player is on this cell
-};
-
-// Walls and the items built on them: a cell the player can only fly over
-bool isWallLike(int cell) {
-    return cell == Game::WALL || cell == Game::TURRET || cell == Game::CHAIN;
-}
-
-// Draw the builder on one cell. Called last, so the player is always on top.
-// - flight line: marching yellow dots on floor; over walls the wall glyph is kept but
-//   recoloured yellow, so the line stays visible while the maze stays readable
-// - trail: a purple tint behind the player that fades out
-// - build sites: a blueprint ghost of the item; the current target blinks
-// - player: a bold star, with a darker "shadow" background while flying over a wall,
-//   and a spinner while it is building
-void renderPlayerEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
-                        int cell, const PlayerCellInfo& info, int buildProgress, int tick) {
-    using namespace ftxui;
-    const bool hasEnemy = glyph.rfind("●", 0) == 0;
-
-    if (info.trailAge >= 0 && info.trailAge < PLAYER_TRAIL) {
-        static const Color trailBg[PLAYER_TRAIL] = {
-            Color::RGB(90, 50, 130), Color::RGB(65, 38, 95), Color::RGB(42, 28, 62), Color::RGB(28, 22, 40),
-        };
-        bg = trailBg[info.trailAge];
-    }
-
-    if (info.flightStep >= 0 && !hasEnemy) {
-        const bool lit = (info.flightStep + tick) % 3 == 0; // dots march towards the site
-        const Color lineFg = lit ? Color::RGB(255, 230, 90) : Color::RGB(170, 140, 40);
-        if (glyph == "  " || glyph == "· ") glyph = "• ";
-        fg = lineFg;
-        if (lit) isBold = true;
-    }
-
-    if (info.siteKind >= 0 && cell == Game::WALL) {
-        glyph = info.siteKind == Game::TURRET ? "▲ " : "∞ ";
-        fg = info.siteKind == Game::TURRET ? Color::RGB(255, 190, 120) : Color::RGB(180, 240, 255);
-        bg = (info.currentSite && tick % 2 == 0) ? Color::RGB(50, 90, 180) : Color::RGB(30, 60, 130);
-        isBold = info.currentSite;
-    }
-
-    if (info.isPlayer) {
-        static const string spinner[4] = {"◐ ", "◓ ", "◑ ", "◒ "};
-        glyph = info.currentSite ? spinner[buildProgress % 4] : "✦ ";
-        fg = Color::RGB(255, 255, 255);
-        bg = isWallLike(cell) ? Color::RGB(80, 30, 110) : Color::RGB(150, 60, 200);
-        isBold = true;
-    }
-}
-
-// Per-cell builder info for the whole maze
-vector<vector<PlayerCellInfo>> playerCells(const Player& player, int rowsN, int colsN) {
-    vector<vector<PlayerCellInfo>> info(rowsN, vector<PlayerCellInfo>(colsN));
-    const auto& flight = player.getFlight();
-    for (int k = player.getFlightIdx(); k < (int)flight.size(); k++)
-        info[flight[k].first][flight[k].second].flightStep = k - player.getFlightIdx();
-    const auto& trail = player.getTrail();
-    for (int k = (int)trail.size() - 1; k >= 0; k--) // newest last, so it wins
-        info[trail[k].first][trail[k].second].trailAge = k;
-    const auto& jobs = player.getJobs();
-    for (int k = 0; k < (int)jobs.size(); k++)
-        info[jobs[k].cell.first][jobs[k].cell.second].siteKind = jobs[k].kind;
-    if (!jobs.empty()) info[jobs.front().cell.first][jobs.front().cell.second].currentSite = true;
-    info[player.getPos().first][player.getPos().second].isPlayer = true;
-    return info;
-}
-
-// Infinity mode only: the current level against the saved record, for the side panel
-ftxui::Element infinityScore(const Game& game, int highScore) {
-    using namespace ftxui;
-    if (!game.isInfinite()) return text("");
-    const int level = game.getLevel() + 1;
-    const Color magenta = Color::RGB(230, 90, 230);
-    Element best = level > highScore
-        ? text("NEW BEST!") | bold | color(Color::RGB(90, 255, 120))
-        : text("best: level " + to_string(highScore)) | dim;
-    return vbox({
-        separator(),
-        hbox({text("∞ Level: ") | color(magenta), text(to_string(level)) | bold}) | center,
-        best | center,
-    });
-}
-
-// One line describing what the builder is doing, for the side panel
-ftxui::Element playerStatus(const Player& player) {
-    using namespace ftxui;
-    const Color purple = Color::RGB(200, 130, 255);
-    const auto& jobs = player.getJobs();
-    string what;
-    if (jobs.empty()) what = "idle";
-    else if (player.isFlying())
-        what = "flying -> (" + to_string(jobs.front().cell.first) + "," + to_string(jobs.front().cell.second) + ")";
-    else what = "building " + to_string(player.getBuildProgress()) + "/" + to_string(BUILD_TICKS);
-    return vbox({
-        hbox({text("✦ Builder: ") | color(purple), text(what) | bold}) | center,
-        text("queue: " + to_string(jobs.size())) | dim | center,
-    });
-}
-
-// Draw the maze with the enemies on top of it
-// mazeBox receives the screen area of the maze, so mouse clicks can be mapped to cells
-ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview& preview) {
-    using namespace ftxui;
-    const auto& maze = game.getMaze();
-    const int rowsN = (int)maze.size();
-    const int colsN = (int)maze[0].size();
-    const auto core = game.getCore();
-
-    // Count enemies per cell so stacked enemies can show a number
-    vector<vector<int>> enemyCount(rowsN, vector<int>(colsN, 0));
-    vector<vector<bool>> slowedHere(rowsN, vector<bool>(colsN, false));
-    for (const auto& e : game.getEnemies()) {
-        enemyCount[e.getPos().first][e.getPos().second]++;
-        if (e.isSlowed()) slowedHere[e.getPos().first][e.getPos().second] = true;
-    }
-
-    // Newest chain pulse per cell, -1 where no chain fired
-    vector<vector<int>> chainAge(rowsN, vector<int>(colsN, -1));
-    for (const auto& s : game.getSlows()) {
-        int& age = chainAge[s.from.first][s.from.second];
-        if (age < 0 || s.age < age) age = s.age;
-    }
-
-    // Newest shot per cell (lowest age), -1 where nothing was fired / hit
-    vector<vector<int>> muzzleAge(rowsN, vector<int>(colsN, -1));
-    vector<vector<int>> hitAge(rowsN, vector<int>(colsN, -1));
-    for (const auto& a : game.getAttacks()) {
-        int& muzzle = muzzleAge[a.from.first][a.from.second];
-        if (muzzle < 0 || a.age < muzzle) muzzle = a.age;
-        int& hit = hitAge[a.to.first][a.to.second];
-        if (hit < 0 || a.age < hit) hit = a.age;
-    }
-
-    // Every enemy's path to the core: step number along the path per cell, -1 where no path runs.
-    // Where paths overlap, the smallest step number is kept.
-    static const int stepDr[5] = {0, -1, 1, 0, 0};
-    static const int stepDc[5] = {0, 0, 0, -1, 1};
-    vector<vector<int>> pathStep(rowsN, vector<int>(colsN, -1));
-    for (const auto& e : game.getEnemies()) {
-        vector<int> path = game.enemyFindPath(e);
-        int r = e.getPos().first;
-        int c = e.getPos().second;
-        for (int k = 0; k < (int)path.size(); k++) {
-            r += stepDr[path[k]];
-            c += stepDc[path[k]];
-            int& step = pathStep[r][c];
-            if (step < 0 || k < step) step = k;
-        }
-    }
-
-    // Newest maze shift per cell, -1 where nothing changed
-    vector<vector<int>> shiftAge(rowsN, vector<int>(colsN, -1));
-    vector<vector<bool>> shiftOpened(rowsN, vector<bool>(colsN, false));
-    for (const auto& s : game.getShifts()) {
-        int& age = shiftAge[s.cell.first][s.cell.second];
-        if (age < 0 || s.age < age) {
-            age = s.age;
-            shiftOpened[s.cell.first][s.cell.second] = s.opened;
-        }
-    }
-
-    const vector<vector<PlayerCellInfo>> playerInfo = playerCells(game.getPlayer(), rowsN, colsN);
-    const int buildProgress = game.getPlayer().getBuildProgress();
-
-    auto isWall = [&](int r, int c) {
-        // Turrets sit on walls, so treat them as walls when joining the wall lines
-        return r >= 0 && r < rowsN && c >= 0 && c < colsN &&
-               (maze[r][c] == Game::WALL || maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN);
-    };
-
-    // Box-drawing glyph for a wall, indexed by which neighbours are walls:
-    // bit 1 = up, 2 = down, 4 = left, 8 = right
-    static const string wallGlyph[16] = {
-        "■", "╹", "╻", "┃", "╸", "┛", "┓", "┫",
-        "╺", "┗", "┏", "┣", "━", "┻", "┳", "╋",
-    };
-
-    const Color floorBg  = Color::RGB(18, 18, 28);
-    const Color wallFg   = Color::RGB(90, 140, 255);
-    const Color coreBg   = Color::RGB(70, 55, 0);
-    const Color coreFg   = Color::RGB(255, 210, 60);
-    const Color spawnBg  = Color::RGB(70, 10, 20);
-    const Color spawnFg  = Color::RGB(255, 80, 90);
-    const Color enemyFg  = Color::RGB(80, 255, 120);
-    const Color turretFg = Color::RGB(255, 140, 40);
-    const Color turretBg = Color::RGB(60, 30, 10);
-    const Color chainFg  = Color::RGB(120, 220, 255);
-    const Color chainBg  = Color::RGB(10, 35, 55);
-
-    Elements rows;
-    for (int i = 0; i < rowsN; i++) {
-        Elements cells;
-        for (int j = 0; j < colsN; j++) {
-            int cell = maze[i][j];
-
-            // Work out the glyph and colours first, then style the cell once,
-            // so the attack effect can override the colours
-            string glyph = "  ";
-            Color fg = wallFg;
-            Color bg = floorBg;
-            bool isBold = false;
-
-            if (enemyCount[i][j] > 0) {
-                // Enemies are drawn on top of whatever cell they stand on
-                int k = enemyCount[i][j];
-                glyph = k == 1 ? (slowedHere[i][j] ? "●~" : "● ") : (k < 10 ? "●" + to_string(k) : "●+");
-                fg = enemyFg;
-                bg = cell == Game::CORE ? coreBg : cell == Game::SPAWN ? spawnBg : floorBg;
-                isBold = true;
-            } else {
-                switch (cell) {
-                case Game::WALL: {
-                    int mask = (isWall(i - 1, j) ? 1 : 0) | (isWall(i + 1, j) ? 2 : 0) |
-                               (isWall(i, j - 1) ? 4 : 0) | (isWall(i, j + 1) ? 8 : 0);
-                    // Second character continues the line to the right neighbour
-                    glyph = wallGlyph[mask] + (mask & 8 ? "━" : " ");
-                    break;
-                }
-                case Game::CORE:
-                    fg = coreFg;
-                    bg = coreBg;
-                    if (make_pair(i, j) == core) {
-                        glyph = "◆ ";
-                        isBold = true;
-                    } else {
-                        glyph = "··";
-                    }
-                    break;
-                case Game::SPAWN:
-                    glyph = "◎ ";
-                    fg = spawnFg;
-                    bg = spawnBg;
-                    isBold = true;
-                    break;
-                case Game::TURRET: {
-                    // Upgraded turrets get their own glyph: ⌖ sniper scope, ≡ LMG barrels
-                    const Item* item = game.itemAt(i, j);
-                    const string name = item ? item->getName() : itemType[0];
-                    glyph = name == itemType[2] ? "⌖ " : name == itemType[3] ? "≡ " : "▲ ";
-                    fg = turretFg;
-                    bg = turretBg;
-                    isBold = true;
-                    break;
-                }
-                case Game::CHAIN: {
-                    // An Electric Fence crackles: its bolt glyph flickers every other tick
-                    const Item* item = game.itemAt(i, j);
-                    const bool fence = item && item->getName() == itemType[4];
-                    glyph = fence ? (game.getTick() % 2 == 0 ? "ϟ " : "ϟ·") : "∞ ";
-                    fg = fence ? Color::RGB(255, 240, 120) : chainFg;
-                    bg = chainBg;
-                    isBold = true;
-                    break;
-                }
-                default:
-                    break;
-                }
-            }
-
-            // Path dots go under every other effect.
-            renderPathEffect(glyph, fg, cell, pathStep[i][j], game.getTick());
-            // Shift first, so combat effects stay visible on top of it.
-            // Slow next, so a turret hit still flashes red on a slowed enemy
-            renderShiftEffect(glyph, fg, bg, isBold, shiftAge[i][j], shiftOpened[i][j]);
-            renderOriginEffect(glyph, fg, bg, isBold, game, i, j);
-            renderSlowEffect(fg, bg, chainAge[i][j], slowedHere[i][j], game.getTick());
-            renderAttackEffect(fg, bg, muzzleAge[i][j], hitAge[i][j]);
-            renderBlueprint(glyph, fg, bg, isBold, maze, i, j, preview);
-            renderBreakPreview(glyph, fg, bg, isBold, maze, i, j, preview);
-            renderUpgradeSelection(fg, bg, isBold, i, j, preview, game.getTick());
-            renderPlayerEffect(glyph, fg, bg, isBold, cell, playerInfo[i][j], buildProgress, game.getTick());
-            Element e = text(glyph) | color(fg) | bgcolor(bg);
-            if (isBold) e = e | bold;
-            cells.push_back(e);
-        }
-        rows.push_back(hbox(std::move(cells)));
-    }
-
-    // Title bar doubles as a status line (it sits in the border, so it takes no extra rows)
-    auto title = hbox({
-        text(game.isInfinite() ? " MAZE ∞ " : " MAZE ") | bold | color(Color::White),
-        text("│ level: ") | color(Color::GrayLight),
-        text(to_string(game.getLevel() + 1)) | bold | color(Color::White),
-        text(" │ core: ") | color(Color::GrayLight),
-        text(to_string(game.getCoreHealth()) + "/" + to_string(CORE_HEALTH)) | bold | color(spawnFg),
-        text(" │ enemies: ") | color(Color::GrayLight),
-        text(to_string(game.getEnemies().size())) | bold | color(enemyFg),
-        text(" │ money: ") | color(Color::GrayLight),
-        text("$" + to_string(game.getMoney())) | bold | color(coreFg),
-        game.isShifting() ? text(" │ ◉ MAZE SHIFTING") | bold | color(Color::RGB(230, 90, 230)) : text(""),
-        text(" ") ,
-    });
-    return window(title, vbox(std::move(rows)) | reflect(mazeBox)) | color(wallFg);
-}
-
-// Map a mouse position to a maze cell. Returns false when the mouse is off the maze.
-bool mouseToCell(const ftxui::Box& mazeBox, const ftxui::Mouse& mouse, int rowsN, int colsN, int& r, int& c) {
-    if (!mazeBox.Contain(mouse.x, mouse.y)) return false;
-    r = mouse.y - mazeBox.y_min;
-    c = (mouse.x - mazeBox.x_min) / 2; // each cell is 2 characters wide
-    return r >= 0 && r < rowsN && c >= 0 && c < colsN;
-}
-
-// Button click: toggle one mode (turret / chain / break), and switch the other two off
-struct TogglePlacing {
-    bool& mode;
-    bool& otherA;
-    bool& otherB;
-    void operator()() const {
-        mode = !mode;
-        if (mode) {
-            otherA = false;
-            otherB = false;
-        }
-    }
-};
-
-// Look of the break button: shows the refund rate, and is highlighted red while breaking
-struct BreakButtonLook {
-    const bool& breaking;
-    ftxui::Element operator()(const ftxui::EntryState& s) const {
-        using namespace ftxui;
-        auto box = vbox({
-            text(" ✕ BREAK ") | bold | center,
-            text(" refund " + to_string(BREAK_REFUND_PERCENT) + "% ") | center,
-            text(breaking ? " click items " : " break item ") | center,
-        }) | border;
-        if (breaking) box = box | color(Color::RGB(255, 120, 120)) | bgcolor(Color::RGB(70, 15, 20));
-        if (s.focused) box = box | inverted;
-        return box;
-    }
-};
-
-// Look of an item button: shows the item's cost, is highlighted while placing it,
-// and is greyed out with a red price when the player can't afford it
-struct ItemButtonLook {
-    string label;      // e.g. " ▲ TURRET "
-    string action;     // e.g. " place turret "
-    const bool& placing;
-    const int& money;  // the player's money, refreshed by the UI on every frame
-    int cost;
-    ftxui::Color activeFg;
-    ftxui::Color activeBg;
-    ftxui::Element operator()(const ftxui::EntryState& s) const {
-        using namespace ftxui;
-        const bool affordable = money >= cost;
-        auto price = text(" $" + to_string(cost) + " ") | center;
-        if (!affordable) price = text(" need $" + to_string(cost) + " ") | color(Color::RGB(255, 90, 90)) | center;
-        auto box = vbox({
-            text(label) | bold | center,
-            price,
-            text(!affordable ? " no money " : placing ? " click walls " : action) | center,
-        }) | border;
-        if (!affordable) box = box | dim;
-        else if (placing) box = box | color(activeFg) | bgcolor(activeBg);
-        if (s.focused) box = box | inverted;
-        return box;
-    }
-};
-
-// One upgrade request from the UI thread, applied by the game thread
+// SESSION_
+// One upgrade request from the UI, applied by the game thread
 struct UpgradeOrder {
     pair<int, int> cell;
     int upgrade; // Game::UPGRADE_SNIPER, UPGRADE_LMG or UPGRADE_FENCE
 };
 
-// Look of an upgrade choice in the upgrade dialog: name, stats and price,
-// greyed out with a red price when the player can't afford it
-struct UpgradeButtonLook {
-    string label;           // e.g. " ⌖ SNIPER "
-    vector<string> stats;   // one line each
-    const int& money;       // the player's money, refreshed by the UI on every frame
-    int cost;
-    ftxui::Color fg;
-    ftxui::Color bg;
-    ftxui::Element operator()(const ftxui::EntryState& s) const {
-        using namespace ftxui;
-        const bool affordable = money >= cost;
-        Elements lines;
-        lines.push_back(text(label) | bold | center);
-        lines.push_back(separator());
-        for (const string& line : stats) lines.push_back(text(" " + line + " "));
-        lines.push_back(separator());
-        if (affordable) lines.push_back(text(" $" + to_string(cost) + " ") | bold | color(Color::RGB(255, 210, 60)) | center);
-        else lines.push_back(text(" need $" + to_string(cost) + " ") | color(Color::RGB(255, 90, 90)) | center);
-        auto box = vbox(std::move(lines)) | border;
-        if (!affordable) box = box | dim;
-        else box = box | color(fg) | bgcolor(bg);
-        if (s.focused || s.active) box = box | inverted;
-        return box;
+// One move request (an item dragged to another wall), applied by the game thread
+struct MoveOrder {
+    pair<int, int> from;
+    pair<int, int> to;
+};
+
+// A running game: owns the Game and the thread that ticks it.
+// Only the game thread changes the Game; the UI reads snapshots and queues orders.
+class GameSession {
+public:
+    explicit GameSession(bool infinite) : game(MAZE_ROWS, MAZE_COLS, START_MONEY, infinite) {
+        game.generateMaze();
+        snapshot = make_shared<Game>(game);
+        worker = thread(&GameSession::run, this);
     }
-};
+    ~GameSession() { stop(); }
+    GameSession(const GameSession&) = delete;
+    GameSession& operator=(const GameSession&) = delete;
 
-// Look of the dialog's cancel button
-struct CancelButtonLook {
-    ftxui::Element operator()(const ftxui::EntryState& s) const {
-        using namespace ftxui;
-        auto box = text(" Cancel ") | center | border;
-        if (s.focused || s.active) box = box | inverted;
-        return box;
+    shared_ptr<const Game> latest() {
+        lock_guard<mutex> lock(m);
+        return snapshot;
     }
-};
-
-// Upgrade button click: queue the upgrade for the game thread and close the dialog.
-// The game thread re-checks money and the turret, so a stale click can't overspend.
-struct RequestUpgrade {
-    int upgrade;
-    const pair<int, int>& cell;
-    const int& money;
-    int cost;
-    vector<UpgradeOrder>& pending;
-    mutex& pendingMutex;
-    bool& show;
-    void operator()() const {
-        if (money < cost) return; // keep the dialog open, the price is shown in red
-        {
-            lock_guard<mutex> lock(pendingMutex);
-            pending.push_back({cell, upgrade});
-        }
-        show = false;
+    // orderBuild / breakItem / upgradeItem re-check money and the cell on the game thread,
+    // so stale or repeated clicks can't overspend or refund twice
+    void orderBuild(int kind, pair<int, int> cell) {
+        lock_guard<mutex> lock(m);
+        BuildJob job;
+        job.kind = kind;
+        job.cell = cell;
+        pendingOrders.push_back(job);
     }
-};
-
-// Cancel button click: close the dialog without upgrading
-struct CloseDialog {
-    bool& show;
-    void operator()() const { show = false; }
-};
-
-// The upgrade dialog's frame: title, the upgrade choices for the clicked item
-// (Sniper / LMG for a turret, Electric Fence for a chain), cancel, and a hint line
-struct UpgradeDialogLook {
-    ftxui::Component sniperButton;
-    ftxui::Component lmgButton;
-    ftxui::Component fenceButton;
-    ftxui::Component cancelButton;
-    const pair<int, int>& cell;
-    const bool& forTurret; // true: the dialog is for a turret, false: for a chain
-    ftxui::Box& dialogBox; // filled in on every frame, so clicks outside can close the dialog
-    ftxui::Element operator()() const {
-        using namespace ftxui;
-        const Color gold = Color::RGB(255, 210, 60);
-        Element choices = forTurret ? hbox({sniperButton->Render(), text(" "), lmgButton->Render()})
-                                    : fenceButton->Render();
-        return vbox({
-            text(forTurret ? " UPGRADE TURRET " : " UPGRADE CHAIN ") | bold | color(gold) | center,
-            text("at (" + to_string(cell.first) + ", " + to_string(cell.second) + ") - choose one, it can't be undone") | dim | center,
-            separator(),
-            choices | center,
-            cancelButton->Render() | center,
-            text("esc / right click / click outside: cancel") | dim | center,
-        }) | borderDouble | color(Color::RGB(255, 230, 150)) | bgcolor(Color::RGB(25, 22, 35)) | reflect(dialogBox);
+    void orderBreak(pair<int, int> cell) {
+        lock_guard<mutex> lock(m);
+        pendingBreaks.push_back(cell);
     }
-};
+    void orderUpgrade(pair<int, int> cell, int upgrade) {
+        lock_guard<mutex> lock(m);
+        pendingUpgrades.push_back({cell, upgrade});
+    }
+    void orderMove(pair<int, int> from, pair<int, int> to) {
+        lock_guard<mutex> lock(m);
+        pendingMoves.push_back({from, to});
+    }
+    void orderExpandCap() {
+        lock_guard<mutex> lock(m);
+        pendingCapExpands++;
+    }
+    void stop() {
+        running = false;
+        if (worker.joinable()) worker.join();
+    }
+    // The level reached (1-based); stops the game first, so reading `game` is safe
+    int levelReached() {
+        stop();
+        return game.getLevel() + 1;
+    }
 
-// Keys and clicks for the open upgrade dialog: Esc, right click,
-// or a left click outside the dialog close it. Everything else goes to its buttons.
-struct UpgradeDialogEvents {
-    bool& show;
-    const ftxui::Box& dialogBox;
-    bool operator()(ftxui::Event e) const {
-        using namespace ftxui;
-        if (e == Event::Escape) {
-            show = false;
-            return true;
-        }
-        if (e.is_mouse() && e.mouse().motion == Mouse::Pressed) {
-            const bool outside = !dialogBox.Contain(e.mouse().x, e.mouse().y);
-            if (e.mouse().button == Mouse::Right || (e.mouse().button == Mouse::Left && outside)) {
-                show = false;
-                return true;
+private:
+    Game game;
+    mutex m;
+    shared_ptr<const Game> snapshot;      // guarded by m
+    vector<BuildJob> pendingOrders;       // guarded by m
+    vector<pair<int, int>> pendingBreaks; // guarded by m
+    vector<UpgradeOrder> pendingUpgrades; // guarded by m
+    vector<MoveOrder> pendingMoves;       // guarded by m
+    int pendingCapExpands = 0;            // guarded by m
+    atomic<bool> running{true};
+    thread worker;
+
+    // Game thread: apply the queued orders, run a tick, publish a new snapshot
+    void run() {
+        while (running) {
+            vector<BuildJob> orders;
+            vector<pair<int, int>> breaks;
+            vector<UpgradeOrder> upgrades;
+            vector<MoveOrder> moves;
+            int capExpands = 0;
+            {
+                lock_guard<mutex> lock(m);
+                orders.swap(pendingOrders);
+                breaks.swap(pendingBreaks);
+                upgrades.swap(pendingUpgrades);
+                moves.swap(pendingMoves);
+                capExpands = pendingCapExpands;
+                pendingCapExpands = 0;
             }
+            for (int i = 0; i < capExpands; i++) game.expandCap();
+            for (const UpgradeOrder& u : upgrades) game.upgradeItem(u.cell.first, u.cell.second, u.upgrade);
+            for (const MoveOrder& mv : moves) game.moveItem(mv.from.first, mv.from.second, mv.to.first, mv.to.second);
+            for (const pair<int, int>& cell : breaks) game.breakItem(cell.first, cell.second);
+            for (const BuildJob& job : orders) game.orderBuild(job.kind, job.cell.first, job.cell.second);
+            game.loop();
+            shared_ptr<const Game> next = make_shared<Game>(game);
+            lock_guard<mutex> lock(m);
+            snapshot = next;
         }
-        return false;
     }
 };
 
@@ -722,380 +156,805 @@ bool saveHighScore(int score) {
     return (bool)out;
 }
 
-// MENU_
-enum MenuChoice { MENU_NONE = -1, MENU_STORY = 0, MENU_INFINITY = 1, MENU_QUIT = 2 };
+// INPUT_
+// The mouse for one frame. A click is handed to the first widget that takes it,
+// and `blocked` hides the mouse from everything under an open dialog.
+struct Pointer {
+    Vector2 pos = {0, 0};
+    bool left = false;  // left button went down this frame
+    bool right = false; // right button went down this frame
+    bool leftUp = false; // left button was let go this frame
+    bool blocked = false;
+    bool hand = false;  // something clickable is under the mouse: show the hand cursor
 
-// Menu button click: remember the choice and close the menu
-struct ChooseMenu {
-    int& choice;
-    int value;
-    ftxui::ScreenInteractive& screen;
-    void operator()() const {
-        choice = value;
-        screen.Exit();
+    bool over(Rectangle r) const { return !blocked && CheckCollisionPointRec(pos, r); }
+    bool clicked(Rectangle r) {
+        if (!left || !over(r)) return false;
+        left = false;
+        return true;
     }
 };
 
-// Look of a menu button: a wide box with a title and a one-line description,
-// lit up in its own colour while it is focused (keyboard) or hovered (mouse)
-struct MenuButtonLook {
-    string title;
-    string description;
-    ftxui::Color fg;
-    ftxui::Color bg;
-    ftxui::Element operator()(const ftxui::EntryState& s) const {
-        using namespace ftxui;
-        const bool lit = s.focused || s.active;
-        auto box = vbox({
-            text((lit ? "▶ " : "  ") + title + (lit ? " ◀" : "  ")) | bold | center,
-            text(description) | center | (lit ? nothing : dim),
-        }) | size(WIDTH, EQUAL, 46) | border;
-        if (lit) box = box | color(fg) | bgcolor(bg);
-        else box = box | color(Color::GrayLight);
-        return box;
-    }
-};
-
-// The menu screen: title, the three buttons and a key hint
-struct MenuLook {
-    ftxui::Component buttons;
-    ftxui::Element operator()() const {
-        using namespace ftxui;
-        const Color wallFg = Color::RGB(90, 140, 255);
-        const Color gold = Color::RGB(255, 210, 60);
-        auto title = vbox({
-            text("┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓") | color(wallFg),
-            hbox({text("┃") | color(wallFg), text("    ◆  S H I F T I N G   M A Z E  ◆    ") | bold | color(gold),
-                  text("┃") | color(wallFg)}),
-            text("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛") | color(wallFg),
-        });
-        return vbox({
-            title | center,
-            text("defend the core while the maze rewires itself") | dim | center,
-            text(""),
-            buttons->Render() | center,
-            text(""),
-            text("↑/↓ or mouse: choose   enter / click: start   q: quit") | dim | center,
-        }) | center | bgcolor(Color::RGB(18, 18, 28));
-    }
-};
-
-// q / Esc on the menu quits the game
-struct MenuEvents {
-    int& choice;
-    ftxui::ScreenInteractive& screen;
-    bool operator()(ftxui::Event e) const {
-        using namespace ftxui;
-        if (e == Event::Character('q') || e == Event::Escape) {
-            choice = MENU_QUIT;
-            screen.Exit();
-            return true;
-        }
-        return false;
-    }
-};
-
-// Show the menu until the player picks something. Returns a MenuChoice.
-int runMenu(ftxui::ScreenInteractive& screen, int highScore) {
-    using namespace ftxui;
-    int choice = MENU_NONE;
-    const string bestText = highScore > 0 ? "best: level " + to_string(highScore) : "no record yet";
-
-    ButtonOption storyOpt;
-    storyOpt.transform = MenuButtonLook{"STORY MODE", "3 levels - clear them all to win",
-                                        Color::RGB(255, 210, 60), Color::RGB(70, 55, 0)};
-    ButtonOption infinityOpt;
-    infinityOpt.transform = MenuButtonLook{"∞ INFINITY MODE", "endless levels - " + bestText,
-                                           Color::RGB(230, 90, 230), Color::RGB(60, 20, 70)};
-    ButtonOption quitOpt;
-    quitOpt.transform = MenuButtonLook{"QUIT", "leave the game",
-                                       Color::RGB(255, 90, 90), Color::RGB(70, 15, 20)};
-
-    auto buttons = Container::Vertical({
-        Button("Story", ChooseMenu{choice, MENU_STORY, screen}, storyOpt),
-        Button("Infinity", ChooseMenu{choice, MENU_INFINITY, screen}, infinityOpt),
-        Button("Quit", ChooseMenu{choice, MENU_QUIT, screen}, quitOpt),
-    });
-    auto menu = CatchEvent(Renderer(buttons, MenuLook{buttons}), MenuEvents{choice, screen});
-    screen.Loop(menu);
-    return choice == MENU_NONE ? MENU_QUIT : choice;
+Pointer readPointer() {
+    Pointer p;
+    p.pos = GetMousePosition();
+    p.left = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    p.right = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    p.leftUp = IsMouseButtonReleased(MOUSE_BUTTON_LEFT);
+    return p;
 }
 
-// Play one game (story or infinity) until the player presses q / Esc.
-// Returns the score: the level reached (1-based).
-// highScore is the saved infinity record, shown in the side panel.
-int runGame(ftxui::ScreenInteractive& screen, bool infinite, int highScore) {
-    using namespace ftxui;
+// Eases from 0 to 1 while a widget is hovered / selected, and back
+struct HoverAnim {
+    float v = 0.0f;
+    void step(bool on, float dt) { v += ((on ? 1.0f : 0.0f) - v) * min(1.0f, dt * 14.0f); }
+};
 
-    Game game(21, 41, 30, infinite);
-    game.generateMaze();
+// Which build tool is active: at most one of the three
+struct Modes {
+    bool turret = false;
+    bool chain = false;
+    bool breaking = false;
+    bool any() const { return turret || chain || breaking; }
+    void clear() { turret = chain = breaking = false; }
+    void toggle(bool& mode) {
+        const bool on = !mode;
+        clear();
+        mode = on;
+    }
+};
 
-    // The UI draws a snapshot of the game, so it never waits on a game tick
-    mutex snapshotMutex;
-    shared_ptr<const Game> snapshot = make_shared<Game>(game);
+// WIDGETS_
+void drawKeyBadge(Vector2 topRight, const string& key, float alpha) {
+    const Rectangle r = {topRight.x - 22, topRight.y, 22, 20};
+    DrawRectangleRounded(r, 0.4f, 6, fade(theme::bg0, 0.7f * alpha));
+    DrawRectangleRoundedLinesEx(r, 0.4f, 6, 1.0f, fade(theme::textLo, alpha));
+    drawTextCentered(key, {r.x + r.width / 2, r.y + r.height / 2}, 14, fade(theme::textMid, alpha));
+}
 
-    // Turret placement: the UI thread only queues requests; the game thread applies them,
-    // so the game state is only ever changed by one thread.
-    bool placingTurret = false;            // UI thread only
-    bool placingChain = false;             // UI thread only
-    bool placingBreak = false;             // UI thread only: break mode
-    vector<BuildJob> pendingOrders;        // guarded by snapshotMutex
-    vector<pair<int, int>> pendingBreaks;  // guarded by snapshotMutex: cells to break
-    Box mazeBox;                           // filled in by render() on every frame
-    pair<int, int> hoverCell = {-1, -1};   // UI thread only: maze cell under the mouse
+// A build tool button: icon, name, price and a one-line hint. It lights up in the tool's
+// colour while active, and greys out with a red price when the player can't afford it.
+// Returns true when clicked.
+// `lockedHint` says why the button is greyed out (no money, item cap reached).
+bool buildButton(Rectangle r, int kind, const string& title, const string& hint, int cost, bool active,
+                 bool affordable, const string& lockedHint, const string& key, HoverAnim& anim, Pointer& ptr,
+                 float dt, float time) {
+    const bool hovered = ptr.over(r);
+    anim.step(hovered || active, dt);
+    if (hovered) ptr.hand = true;
+    const Color accent = kind == Game::TURRET ? theme::orange : kind == Game::CHAIN ? theme::cyan : theme::red;
+    const float a = affordable || active ? 1.0f : 0.45f;
 
-    int shownMoney = game.getMoney();      // UI thread only: money in the snapshot being drawn
+    Color fill = mix(theme::panel, accent, 0.06f + 0.10f * anim.v);
+    if (active) fill = mix(theme::panel, accent, 0.26f);
+    const Color edge = active ? accent : mix(theme::panelEdge, accent, 0.6f * anim.v);
+    if (active) drawGlow({r.x + r.width / 2, r.y + r.height / 2}, r.width * 0.6f, accent, 0.18f);
+    drawPanel(r, fill, edge, 12);
+    if (active) DrawRectangleRounded({r.x + 6, r.y + 12, 4, r.height - 24}, 1.0f, 4, accent);
 
-    // Upgrade dialog: clicking a plain turret / chain opens it, the game thread applies the choice
-    bool showUpgrade = false;              // UI thread only: dialog open
-    pair<int, int> upgradeCell = {-1, -1}; // UI thread only: item the dialog is for
-    bool upgradingTurret = false;          // UI thread only: the dialog shows turret upgrades
-    bool upgradingChain = false;           // UI thread only: the dialog shows chain upgrades
-    vector<UpgradeOrder> pendingUpgrades;  // guarded by snapshotMutex
-    Box dialogBox;                         // filled in by the dialog on every frame
+    const Vector2 iconC = {r.x + 40, r.y + r.height / 2};
+    DrawCircleV(iconC, 26, fade(theme::bg0, 0.6f));
+    if (kind == Game::TURRET) drawTurretIcon(iconC, 44, itemType[0], active ? time * 90.0f : -90.0f, 0.0f, a);
+    else if (kind == Game::CHAIN) drawChainIcon(iconC, 44, itemType[1], time, (int)(time * 10), a);
+    else drawBreakIcon(iconC, 44, fade(accent, a));
 
-    const int sniperCost = game.upgradeCostOf(Game::UPGRADE_SNIPER);
-    const int lmgCost = game.upgradeCostOf(Game::UPGRADE_LMG);
+    drawText(title, {r.x + 76, r.y + 13}, 21, fade(theme::textHi, a));
+    drawText(active ? hint : (affordable ? (kind == -1 ? "refund " + to_string(BREAK_REFUND_PERCENT) + "%" : "click a wall")
+                                         : lockedHint),
+             {r.x + 76, r.y + 39}, 15, active ? accent : fade(affordable ? theme::textLo : theme::red, a), false);
+    if (cost > 0) drawTextRight("$" + to_string(cost), {r.x + r.width - 14, r.y + 36}, 22,
+                                affordable ? theme::gold : fade(theme::red, 0.9f));
+    drawKeyBadge({r.x + r.width - 10, r.y + 9}, key, a);
+    return ptr.clicked(r);
+}
 
-    ButtonOption sniperOpt;
-    sniperOpt.transform = UpgradeButtonLook{
-        " ⌖ SNIPER ",
-        {"range  " + to_string(SNIPER_RANGE), "damage " + to_string(SNIPER_DAMAGE),
-         "reload " + to_string(SNIPER_COOLDOWN) + " ticks", "hits the toughest", "enemy in range"},
-        shownMoney, sniperCost, Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
-    auto sniperButton = Button("Sniper",
-        RequestUpgrade{Game::UPGRADE_SNIPER, upgradeCell, shownMoney, sniperCost, pendingUpgrades, snapshotMutex, showUpgrade},
-        sniperOpt);
+// A plain text button (dialog cancel, game over "menu")
+bool textButton(Rectangle r, const string& label, Color accent, HoverAnim& anim, Pointer& ptr, float dt) {
+    const bool hovered = ptr.over(r);
+    anim.step(hovered, dt);
+    if (hovered) ptr.hand = true;
+    drawPanel(r, mix(theme::panel, accent, 0.08f + 0.22f * anim.v), mix(theme::panelEdge, accent, anim.v), 10);
+    drawTextCentered(label, {r.x + r.width / 2, r.y + r.height / 2}, 19, mix(theme::textMid, theme::textHi, anim.v));
+    return ptr.clicked(r);
+}
 
-    ButtonOption lmgOpt;
-    lmgOpt.transform = UpgradeButtonLook{
-        " ≡ LMG ",
-        {"range  " + to_string(LMG_RANGE), "damage " + to_string(LMG_DAMAGE) + " x " + to_string(LMG_BULLETS),
-         "reload " + to_string(LMG_COOLDOWN) + " tick", "sprays the closest", "enemies in range"},
-        shownMoney, lmgCost, Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
-    auto lmgButton = Button("LMG",
-        RequestUpgrade{Game::UPGRADE_LMG, upgradeCell, shownMoney, lmgCost, pendingUpgrades, snapshotMutex, showUpgrade},
-        lmgOpt);
+void drawLabel(const string& s, Vector2 at) {
+    drawText(s, at, 13, theme::textLo);
+}
 
-    const int fenceCost = game.upgradeCostOf(Game::UPGRADE_FENCE);
-    ButtonOption fenceOpt;
-    fenceOpt.transform = UpgradeButtonLook{
-        " ϟ ELECTRIC FENCE ",
-        {"range  " + to_string(FENCE_RANGE), "slow   " + to_string(FENCE_SLOW) + " (chain: " + to_string(CHAIN_SLOW) + ")",
-         "shock  " + to_string(FENCE_DAMAGE) + " every tick", "slows and shocks", "every enemy in range"},
-        shownMoney, fenceCost, Color::RGB(255, 240, 120), Color::RGB(10, 35, 55)};
-    auto fenceButton = Button("Electric Fence",
-        RequestUpgrade{Game::UPGRADE_FENCE, upgradeCell, shownMoney, fenceCost, pendingUpgrades, snapshotMutex, showUpgrade},
-        fenceOpt);
+// GAMEUI_
+// What the status line under the build buttons says, most important first
+struct StatusLine {
+    string text;
+    Color color;
+};
 
-    ButtonOption cancelOpt;
-    cancelOpt.transform = CancelButtonLook{};
-    auto cancelButton = Button("Cancel", CloseDialog{showUpgrade}, cancelOpt);
+// Time left on an item's move cooldown, e.g. "3.2s"
+string moveWait(const Game& g, pair<int, int> cell) {
+    const int tenths = g.getMoveCooldown(cell.first, cell.second); // one tick is 100 ms
+    return to_string(tenths / 10) + "." + to_string(tenths % 10) + "s";
+}
 
-    // Maybe() hides the choices that don't belong to the clicked item from events too,
-    // so a hidden button can never be clicked or focused
-    auto upgradeDialog = Renderer(
-        Container::Vertical({
-            Container::Horizontal({Maybe(sniperButton, &upgradingTurret), Maybe(lmgButton, &upgradingTurret)}),
-            Maybe(fenceButton, &upgradingChain),
-            cancelButton,
-        }),
-        UpgradeDialogLook{sniperButton, lmgButton, fenceButton, cancelButton, upgradeCell, upgradingTurret, dialogBox});
-    upgradeDialog = CatchEvent(upgradeDialog, UpgradeDialogEvents{showUpgrade, dialogBox});
+StatusLine statusFor(const Game& g, const Modes& modes, const BuildPreview& preview) {
+    if (g.isWon()) return {"VICTORY - all levels cleared!", theme::green};
+    if (g.isGameOver()) return {"GAME OVER - the core fell", theme::red};
+    if (preview.moving.first >= 0) {
+        if (g.getMoveCooldown(preview.moving.first, preview.moving.second) > 0)
+            return {"Item recharging - " + moveWait(g, preview.moving), theme::red};
+        if (preview.cell.first < 0 || preview.cell == preview.moving) return {"Drag onto a wall to move (free)", theme::blueprint};
+        if (g.nearSpawn(preview.cell.first, preview.cell.second)) return {"Too close to a spawn!", theme::red};
+        if (!preview.buildable) return {"Can only move onto a wall", theme::red};
+        return {"Release to move here - free", theme::blueprint};
+    }
+    if (preview.kind != Game::SPACE && !g.hasItemRoom()) return {"Item cap reached - expand it [4]", theme::red};
+    if (preview.kind != Game::SPACE && !preview.affordable) return {"Not enough money!", theme::red};
+    if (preview.kind != Game::SPACE && preview.cell.first >= 0 && g.nearSpawn(preview.cell.first, preview.cell.second))
+        return {"Too close to a spawn!", theme::red};
+    if (modes.breaking) {
+        int refund = 0;
+        if (preview.cell.first >= 0) refund = g.refundOf(g.getMaze()[preview.cell.first][preview.cell.second]);
+        if (refund > 0) return {"Break for +$" + to_string(refund), theme::gold};
+        return {"Click an item to break it", {255, 130, 130, 255}};
+    }
+    if (modes.turret) return {"Placing turrets - click walls", theme::orange};
+    if (modes.chain) return {"Placing chains - click walls", theme::cyan};
+    if (preview.cell.first >= 0 && g.getMoveCooldown(preview.cell.first, preview.cell.second) > 0)
+        return {"This item can move in " + moveWait(g, preview.cell), theme::textLo};
+    return {"Pick a tool, click an item to upgrade, or drag it to move", theme::textLo};
+}
 
-    ButtonOption turretOpt;
-    turretOpt.transform = ItemButtonLook{" ▲ TURRET ", " place turret ", placingTurret, shownMoney,
-                                         game.getTurretCost(), Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
-    auto turretButton = Button("Turret", TogglePlacing{placingTurret, placingChain, placingBreak}, turretOpt);
+void drawTopBar(Rectangle bar, const Game& g, float time) {
+    // Logo: a small spinning gem, the name and the mode
+    const Vector2 gem = {bar.x + 22, bar.y + bar.height / 2};
+    drawGlow(gem, 30, theme::gold, 0.35f);
+    DrawPoly(gem, 4, 13, time * 35.0f, theme::gold);
+    DrawPoly(gem, 4, 6, -time * 50.0f, fade(WHITE, 0.9f));
+    drawText("SHIFTING", {bar.x + 46, bar.y + bar.height / 2 - 15}, 28, theme::textHi);
+    const float w = measureText("SHIFTING ", 28).x;
+    drawText("MAZE", {bar.x + 46 + w, bar.y + bar.height / 2 - 15}, 28, theme::gold);
+    const float x0 = bar.x + 46 + w + measureText("MAZE", 28).x + 16;
+    const Color modeCol = g.isInfinite() ? theme::magenta : theme::blueprint;
+    const string mode = g.isInfinite() ? "INFINITY" : "STORY";
+    const float mw = measureText(mode, 14).x + 20;
+    const Rectangle chip = {x0, bar.y + bar.height / 2 - 12, mw, 24};
+    DrawRectangleRounded(chip, 1.0f, 8, fade(modeCol, 0.18f));
+    DrawRectangleRoundedLinesEx(chip, 1.0f, 8, 1.0f, fade(modeCol, 0.7f));
+    drawTextCentered(mode, {chip.x + chip.width / 2, chip.y + chip.height / 2}, 14, modeCol);
 
-    ButtonOption chainOpt;
-    chainOpt.transform = ItemButtonLook{" ∞ CHAIN ", " place chain ", placingChain, shownMoney,
-                                        game.getChainCost(), Color::RGB(120, 220, 255), Color::RGB(10, 35, 55)};
-    auto chainButton = Button("Chain", TogglePlacing{placingChain, placingTurret, placingBreak}, chainOpt);
+    // Right side: a blinking warning while the maze rewires itself
+    if (g.isShifting()) {
+        const float blink = 0.55f + 0.45f * sinf(time * 10.0f);
+        const string s = "MAZE SHIFTING";
+        const float sw = measureText(s, 17).x + 40;
+        const Rectangle r = {bar.x + bar.width - sw, bar.y + bar.height / 2 - 16, sw, 32};
+        drawGlow({r.x + r.width / 2, r.y + r.height / 2}, sw * 0.7f, theme::magenta, 0.25f * blink);
+        DrawRectangleRounded(r, 1.0f, 8, fade(theme::magenta, 0.22f * blink));
+        DrawRectangleRoundedLinesEx(r, 1.0f, 8, 1.5f, fade(theme::magenta, blink));
+        DrawPoly({r.x + 17, r.y + 16}, 4, 6, time * 200.0f, theme::magenta);
+        drawText(s, {r.x + 29, r.y + 6}, 17, fade(WHITE, 0.6f + 0.4f * blink));
+    }
+}
 
-    ButtonOption breakOpt;
-    breakOpt.transform = BreakButtonLook{placingBreak};
-    auto breakButton = Button("Break", TogglePlacing{placingBreak, placingTurret, placingChain}, breakOpt);
+struct PanelResult {
+    bool toggleTurret = false;
+    bool toggleChain = false;
+    bool toggleBreak = false;
+    bool expandCap = false;
+};
 
-    auto buttons = Container::Vertical({turretButton, chainButton, breakButton});
+// Item cap card: items on the map (built + queued) against the cap, and a button
+// that buys ITEM_CAP_STEP more slots for a fee that grows with each purchase.
+// Returns true when the expand button is clicked.
+bool capCard(Rectangle r, const Game& g, HoverAnim& anim, Pointer& ptr, float dt) {
+    drawPanel(r, theme::panel, theme::panelEdge);
+    const int count = g.itemCount();
+    const int cap = g.itemCap();
+    const Color col = count >= cap ? theme::red : count * 5 >= cap * 4 ? theme::orange : theme::textHi;
+    drawLabel("ITEMS", {r.x + 16, r.y + 8});
+    drawText(to_string(count) + " / " + to_string(cap), {r.x + 16, r.y + 22}, 20, col);
 
-    auto ui = Renderer(buttons, [&] {
-        shared_ptr<const Game> current;
-        {
-            lock_guard<mutex> lock(snapshotMutex);
-            current = snapshot;
-        }
-        shownMoney = current->getMoney(); // read by the buttons' looks below
-        BuildPreview preview;
-        preview.kind = placingTurret ? Game::TURRET : placingChain ? Game::CHAIN : Game::SPACE;
-        preview.cell = hoverCell;
-        preview.affordable = current->canAfford(preview.kind);
-        preview.buildable = hoverCell.first >= 0 && current->canBuildAt(hoverCell.first, hoverCell.second);
-        preview.breaking = placingBreak;
-        if (showUpgrade) preview.upgrading = upgradeCell;
-
-        Element status = text(placingTurret ? "Placing: TURRET" : placingChain ? "Placing: CHAIN" : "Placing: OFF") | dim | center;
-        if (placingBreak) {
-            // Show the refund for the hovered item, if the mouse is on one
-            int refund = 0;
-            if (hoverCell.first >= 0)
-                refund = current->refundOf(current->getMaze()[hoverCell.first][hoverCell.second]);
-            if (refund > 0) status = text("Break: +$" + to_string(refund)) | bold | color(Color::RGB(255, 210, 60)) | center;
-            else status = text("Breaking: click an item") | color(Color::RGB(255, 120, 120)) | center;
-        }
-        if (preview.kind != Game::SPACE && hoverCell.first >= 0 &&
-            current->nearSpawn(hoverCell.first, hoverCell.second))
-            status = text("Too close to a spawn!") | bold | color(Color::RGB(255, 90, 90)) | center;
-        if (!preview.affordable) status = text("Not enough money!") | bold | color(Color::RGB(255, 90, 90)) | center;
-        if (current->isGameOver())
-            status = text(current->isInfinite() ? "GAME OVER - reached level " + to_string(current->getLevel() + 1)
-                                                : "GAME OVER - core destroyed") | bold | color(Color::RGB(255, 60, 60)) | center;
-        if (current->isWon()) status = text("YOU WIN - all levels cleared!") | bold | color(Color::RGB(90, 255, 120)) | center;
-        auto sidePanel = vbox({
-            hbox({text("Money: "), text("$" + to_string(shownMoney)) | bold | color(Color::RGB(255, 210, 60))}) | center,
-            turretButton->Render(),
-            chainButton->Render(),
-            breakButton->Render(),
-            status,
-            separator(),
-            playerStatus(current->getPlayer()),
-            infinityScore(*current, highScore),
-        });
-        return vbox({
-            hbox({
-                render(*current, mazeBox, preview),
-                text(" "),
-                sidePanel,
-            }) | center,
-            text("q: menu   esc / right click: stop placing / breaking   click a turret / chain: upgrade   break: 80% refund") | dim | center,
-        }) | center;
-    });
-
-    ui = CatchEvent(ui, [&](Event e) {
-        if (e.is_mouse()) {
-            lock_guard<mutex> lock(snapshotMutex); // the game thread swaps the snapshot
-            const auto& maze = snapshot->getMaze();
-
-            // Track the hovered cell for the blueprint (doesn't consume the event)
-            int r = -1, c = -1;
-            if (mouseToCell(mazeBox, e.mouse(), (int)maze.size(), (int)maze[0].size(), r, c))
-                hoverCell = {r, c};
-            else
-                hoverCell = {-1, -1};
-
-            const bool placing = placingTurret || placingChain || placingBreak;
-            const bool pressed = e.mouse().motion == Mouse::Pressed;
-
-            // Right click stops placing / breaking
-            if (placing && pressed && e.mouse().button == Mouse::Right) {
-                placingTurret = false;
-                placingChain = false;
-                placingBreak = false;
-                return true;
-            }
-
-            // Click on a turret / chain while break mode is on: break it right away.
-            // Break mode stays on, so the player can keep breaking items.
-            if (placingBreak && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0) {
-                if (maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN)
-                    pendingBreaks.push_back({r, c});
-                return true;
-            }
-
-            // Click on a wall while placing mode is on: order a turret / chain there,
-            // the builder flies over and builds it. Placing mode stays on, so the
-            // player can keep ordering the same item.
-            if (placing && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0) {
-                const int kind = placingTurret ? Game::TURRET : Game::CHAIN;
-                if (snapshot->canBuildAt(r, c) && snapshot->canAfford(kind)) {
-                    BuildJob job;
-                    job.kind = kind;
-                    job.cell = {r, c};
-                    pendingOrders.push_back(job);
-                }
-                return true;
-            }
-
-            // Click on a plain turret / chain while no mode is on: open the upgrade dialog for it
-            if (!placing && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0 &&
-                snapshot->canUpgrade(r, c)) {
-                upgradeCell = {r, c};
-                upgradingTurret = maze[r][c] == Game::TURRET;
-                upgradingChain = !upgradingTurret;
-                showUpgrade = true;
-                return true;
-            }
-        }
-        if (e == Event::Escape && (placingTurret || placingChain || placingBreak)) {
-            placingTurret = false;
-            placingChain = false;
-            placingBreak = false;
-            return true;
-        }
-        // Press q or Esc to go back to the menu (Ctrl+C quits)
-        if (e == Event::Character('q') || e == Event::Escape) {
-            screen.Exit();
-            return true;
-        }
+    const Rectangle btn = {r.x + r.width - 150, r.y + 7, 140, r.height - 14};
+    if (g.capMaxed()) {
+        drawPanel(btn, fade(theme::bg0, 0.5f), theme::panelEdge, 10);
+        drawTextCentered("MAX CAP", {btn.x + btn.width / 2, btn.y + btn.height / 2}, 16, theme::textLo);
         return false;
-    });
+    }
+    const bool affordable = g.canExpandCap();
+    const bool hovered = ptr.over(btn);
+    anim.step(hovered, dt);
+    if (hovered) ptr.hand = true;
+    const float a = affordable ? 1.0f : 0.45f;
+    drawPanel(btn, mix(theme::panel, theme::gold, 0.06f + 0.18f * anim.v * a), mix(theme::panelEdge, theme::gold, 0.6f * anim.v * a), 10);
+    drawText("+" + to_string(ITEM_CAP_STEP), {btn.x + 12, btn.y + btn.height / 2 - 10}, 18, fade(theme::textHi, a));
+    drawTextRight("$" + to_string(g.capExpandCost()), {btn.x + btn.width - 34, btn.y + btn.height / 2 - 10}, 18,
+                  affordable ? theme::gold : fade(theme::red, 0.9f));
+    drawKeyBadge({btn.x + btn.width - 8, btn.y + btn.height / 2 - 10}, "4", a);
+    return ptr.clicked(btn) && affordable;
+}
 
-    // The upgrade dialog sits on top of the game; while it is open it gets every event,
-    // so map clicks and 'q' don't reach the game underneath
-    ui = Modal(ui, upgradeDialog, &showUpgrade);
+// The side panel: stats, build tools, status line, the builder, and the infinity record
+PanelResult drawSidePanel(Rectangle area, const Game& g, const Modes& modes, const StatusLine& status,
+                          int highScore, HoverAnim* anims, Pointer& ptr, float dt, float time) {
+    PanelResult res;
+    float y = area.y;
+    const float x = area.x;
+    const float w = area.width;
 
-    // Game thread: run ticks and publish a new snapshot after each one
-    atomic<bool> running = true;
-    thread gameThread([&] {
-        while (running) {
-            vector<BuildJob> orders;
-            vector<pair<int, int>> breaks;
-            vector<UpgradeOrder> upgrades;
-            {
-                lock_guard<mutex> lock(snapshotMutex);
-                orders.swap(pendingOrders);
-                breaks.swap(pendingBreaks);
-                upgrades.swap(pendingUpgrades);
-            }
-            // upgradeItem re-checks money and that the item is still a plain turret / chain
-            for (const UpgradeOrder& u : upgrades) game.upgradeItem(u.cell.first, u.cell.second, u.upgrade);
-            // breakItem re-checks the cell, so a double click can't refund twice
-            for (const pair<int, int>& cell : breaks) game.breakItem(cell.first, cell.second);
-            // orderBuild re-checks money, so rapid clicks can't overspend
-            for (const BuildJob& job : orders) game.orderBuild(job.kind, job.cell.first, job.cell.second);
-            game.loop();
-            auto next = make_shared<Game>(game);
-            {
-                lock_guard<mutex> lock(snapshotMutex);
-                snapshot = next;
-            }
-            screen.PostEvent(Event::Custom); // ask the UI to redraw
+    // Stats card
+    const Rectangle stats = {x, y, w, 158};
+    drawPanel(stats, theme::panel, theme::panelEdge);
+    drawLabel("MONEY", {x + 18, y + 14});
+    drawText("$" + to_string(g.getMoney()), {x + 18, y + 28}, 38, theme::gold);
+    const string lvl = g.isInfinite() ? to_string(g.getLevel() + 1) : to_string(g.getLevel() + 1) + " / 3";
+    drawLabel("LEVEL", {x + w * 0.52f, y + 14});
+    drawText(lvl, {x + w * 0.52f, y + 30}, 24, theme::textHi);
+    drawLabel("ENEMIES", {x + w * 0.76f, y + 14});
+    drawText(to_string(g.getEnemies().size()), {x + w * 0.76f, y + 30}, 24, theme::green);
+
+    const float hp = (float)g.getCoreHealth() / CORE_HEALTH;
+    const Color hpCol = hp > 0.5f ? theme::gold : hp > 0.25f ? theme::orange : theme::red;
+    drawLabel("CORE INTEGRITY", {x + 18, y + 90});
+    drawTextRight(to_string(g.getCoreHealth()) + " / " + to_string(CORE_HEALTH), {x + w - 18, y + 86}, 17, hpCol);
+    drawBar({x + 18, y + 114, w - 36, 14}, hp, hpCol, fade(theme::bg0, 0.8f));
+    if (hp <= 0.25f && hp > 0.0f) // low core: the bar pulses red
+        DrawRectangleRoundedLinesEx({x + 16, y + 112, w - 32, 18}, 1.0f, 8, 2.0f, fade(theme::red, 0.5f + 0.5f * sinf(time * 8.0f)));
+    y += stats.height + 14;
+
+    // Build tools
+    drawLabel("BUILD", {x + 4, y});
+    y += 20;
+    const float bh = 60;
+    const bool room = g.hasItemRoom();
+    const string locked = room ? "not enough money" : "item cap reached";
+    res.toggleTurret = buildButton({x, y, w, bh}, Game::TURRET, "Turret", "click walls to build", g.getTurretCost(),
+                                   modes.turret, room && g.canAfford(Game::TURRET), locked, "1", anims[0], ptr, dt, time);
+    y += bh + 8;
+    res.toggleChain = buildButton({x, y, w, bh}, Game::CHAIN, "Chain", "click walls to build", g.getChainCost(),
+                                  modes.chain, room && g.canAfford(Game::CHAIN), locked, "2", anims[1], ptr, dt, time);
+    y += bh + 8;
+    res.toggleBreak = buildButton({x, y, w, bh}, -1, "Break", "click items to remove", 0,
+                                  modes.breaking, true, "", "3", anims[2], ptr, dt, time);
+    y += bh + 8;
+    res.expandCap = capCard({x, y, w, 48}, g, anims[3], ptr, dt);
+    y += 48 + 12;
+
+    // Status line
+    const Rectangle st = {x, y, w, 38};
+    DrawRectangleRounded(st, 1.0f, 8, fade(status.color, 0.10f));
+    DrawRectangleRoundedLinesEx(st, 1.0f, 8, 1.0f, fade(status.color, 0.45f));
+    drawTextCentered(status.text, {st.x + st.width / 2, st.y + st.height / 2}, 16, status.color);
+    y += st.height + 14;
+
+    // Builder card
+    const Player& player = g.getPlayer();
+    const Rectangle bc = {x, y, w, 76};
+    drawPanel(bc, theme::panel, theme::panelEdge);
+    const Vector2 dc = {x + 36, y + 38};
+    drawGlow(dc, 34, theme::purple, 0.4f);
+    DrawCircleV(dc, 15, theme::purple);
+    DrawPoly(dc, 4, 13, time * 120.0f, fade(WHITE, 0.95f));
+    DrawPoly(dc, 4, 7, time * 120.0f + 45.0f, {255, 240, 255, 255});
+    drawLabel("BUILDER DRONE", {x + 66, y + 14});
+    const auto& jobs = player.getJobs();
+    string what = "idle";
+    Color whatCol = theme::textMid;
+    if (!jobs.empty() && player.isFlying()) {
+        what = "flying to site";
+        whatCol = theme::yellow;
+    } else if (!jobs.empty()) {
+        what = "building";
+        whatCol = theme::gold;
+    }
+    drawText(what, {x + 66, y + 30}, 20, whatCol);
+    if (!jobs.empty() && !player.isFlying())
+        drawBar({x + 66, y + 56, w - 150, 8}, (float)player.getBuildProgress() / BUILD_TICKS, theme::gold, fade(theme::bg0, 0.8f));
+    drawLabel("QUEUE", {x + w - 64, y + 14});
+    drawText(to_string(jobs.size()), {x + w - 64, y + 30}, 24, jobs.empty() ? theme::textLo : theme::textHi);
+    y += bc.height + 14;
+
+    // Infinity record
+    if (g.isInfinite()) {
+        const int level = g.getLevel() + 1;
+        const Rectangle ic = {x, y, w, 64};
+        const bool best = level > highScore;
+        drawPanel(ic, mix(theme::panel, theme::magenta, 0.08f), fade(theme::magenta, 0.5f));
+        drawLabel("INFINITY RUN", {x + 18, y + 12});
+        drawText("Level " + to_string(level), {x + 18, y + 28}, 22, theme::magenta);
+        if (best) drawTextRight("NEW BEST!", {x + w - 18, y + 26}, 22, mix(theme::green, WHITE, 0.3f + 0.3f * sinf(time * 6.0f)));
+        else drawTextRight("best: level " + to_string(highScore), {x + w - 18, y + 30}, 17, theme::textLo, false);
+    }
+    return res;
+}
+
+// UPGRADE_
+// The upgrade dialog's state: which item it is for
+struct UpgradeDialog {
+    bool open = false;
+    pair<int, int> cell = {-1, -1};
+    bool forTurret = false;
+    HoverAnim cards[2];
+    HoverAnim cancel;
+};
+
+struct UpgradeChoice {
+    int upgrade;
+    string name;
+    vector<string> stats;
+};
+
+// One upgrade card. Returns true when clicked.
+bool upgradeCard(Rectangle r, const UpgradeChoice& choice, int cost, bool affordable,
+                 HoverAnim& anim, Pointer& ptr, float dt, float time) {
+    const bool hovered = ptr.over(r);
+    anim.step(hovered && affordable, dt);
+    if (hovered && affordable) ptr.hand = true;
+    const bool fence = choice.upgrade == Game::UPGRADE_FENCE;
+    const Color accent = fence ? theme::yellow : choice.upgrade == Game::UPGRADE_SNIPER ? theme::sniper : theme::lmg;
+    const float a = affordable ? 1.0f : 0.45f;
+    Rectangle rr = r;
+    rr.y -= 6.0f * anim.v; // lifts when hovered
+    if (anim.v > 0.01f) drawGlow({rr.x + rr.width / 2, rr.y + rr.height / 2}, rr.width * 0.75f, accent, 0.22f * anim.v);
+    drawPanel(rr, mix(theme::panel, accent, 0.05f + 0.12f * anim.v), fade(mix(theme::panelEdge, accent, 0.4f + 0.6f * anim.v), a), 14);
+
+    const Vector2 ic = {rr.x + rr.width / 2, rr.y + 56};
+    DrawCircleV(ic, 40, fade(theme::bg0, 0.7f));
+    drawGlow(ic, 60, accent, 0.25f * a);
+    if (fence) drawChainIcon(ic, 70, itemType[4], time, (int)(time * 10), a);
+    else drawTurretIcon(ic, 70, choice.upgrade == Game::UPGRADE_SNIPER ? itemType[2] : itemType[3], -90.0f + sinf(time * 1.5f) * 25.0f, 0.0f, a);
+
+    drawTextCentered(choice.name, {ic.x, rr.y + 118}, 22, fade(accent, a));
+    float ly = rr.y + 140;
+    for (const string& line : choice.stats) {
+        drawTextCentered(line, {ic.x, ly}, 15, fade(theme::textMid, a), false);
+        ly += 19;
+    }
+    const Rectangle price = {rr.x + 20, rr.y + rr.height - 44, rr.width - 40, 30};
+    DrawRectangleRounded(price, 1.0f, 8, fade(affordable ? theme::gold : theme::red, 0.14f));
+    drawTextCentered(affordable ? "$" + to_string(cost) : "need $" + to_string(cost),
+                     {price.x + price.width / 2, price.y + price.height / 2}, 18, affordable ? theme::gold : theme::red);
+    return affordable && ptr.clicked(r);
+}
+
+// Draw the dialog and handle its clicks. Esc, right click, Cancel or a click outside close it.
+void runUpgradeDialog(UpgradeDialog& d, const Game& g, GameSession& session, Pointer& ptr, float dt, float time) {
+    const int W = GetScreenWidth();
+    const int H = GetScreenHeight();
+    DrawRectangle(0, 0, W, H, fade(theme::bg0, 0.6f));
+
+    vector<UpgradeChoice> choices;
+    if (d.forTurret) {
+        choices.push_back({Game::UPGRADE_SNIPER, "SNIPER",
+                           {"range " + to_string(SNIPER_RANGE) + "  |  damage " + to_string(SNIPER_DAMAGE),
+                            "reload " + to_string(SNIPER_COOLDOWN) + " ticks", "hits the toughest", "enemy in range"}});
+        choices.push_back({Game::UPGRADE_LMG, "LMG",
+                           {"range " + to_string(LMG_RANGE) + "  |  damage " + to_string(LMG_DAMAGE) + " x " + to_string(LMG_BULLETS),
+                            "reload " + to_string(LMG_COOLDOWN) + " tick", "sprays the closest", "enemies in range"}});
+    } else {
+        choices.push_back({Game::UPGRADE_FENCE, "ELECTRIC FENCE",
+                           {"range " + to_string(FENCE_RANGE) + "  |  slow " + to_string(FENCE_SLOW) + " (chain " + to_string(CHAIN_SLOW) + ")",
+                            "shock " + to_string(FENCE_DAMAGE) + " every tick", "slows and shocks", "every enemy in range"}});
+    }
+
+    const float cardW = 250;
+    const float cardH = 270;
+    const float gap = 22;
+    const float dw = choices.size() * cardW + (choices.size() - 1) * gap + 64;
+    const float dh = cardH + 210;
+    const Rectangle box = {(W - dw) / 2, (H - dh) / 2, dw, dh};
+    drawGlow({box.x + box.width / 2, box.y + box.height / 2}, dw * 0.8f, theme::gold, 0.10f);
+    drawPanel(box, {22, 24, 44, 250}, fade(theme::gold, 0.6f), 18);
+
+    drawTextCentered(d.forTurret ? "UPGRADE TURRET" : "UPGRADE CHAIN", {box.x + dw / 2, box.y + 36}, 30, theme::gold);
+    drawTextCentered("at (" + to_string(d.cell.first) + ", " + to_string(d.cell.second) + ")  -  choose one, it can't be undone",
+                     {box.x + dw / 2, box.y + 68}, 15, theme::textLo, false);
+
+    for (size_t i = 0; i < choices.size(); i++) {
+        const Rectangle r = {box.x + 32 + i * (cardW + gap), box.y + 96, cardW, cardH};
+        const int cost = g.upgradeCostOf(choices[i].upgrade);
+        if (upgradeCard(r, choices[i], cost, g.getMoney() >= cost, d.cards[i], ptr, dt, time)) {
+            session.orderUpgrade(d.cell, choices[i].upgrade);
+            d.open = false;
         }
-    });
+    }
+    const Rectangle cancel = {box.x + dw / 2 - 70, box.y + dh - 92, 140, 40};
+    if (textButton(cancel, "Cancel", theme::red, d.cancel, ptr, dt)) d.open = false;
+    drawTextCentered("Esc / right click / click outside: cancel", {box.x + dw / 2, box.y + dh - 30}, 14, theme::textLo, false);
 
-    screen.Loop(ui);
+    if (ptr.right || (ptr.left && !CheckCollisionPointRec(ptr.pos, box))) d.open = false;
+    // The item may have been broken or upgraded since the dialog opened
+    if (!g.canUpgrade(d.cell.first, d.cell.second)) d.open = false;
+}
 
-    running = false;
-    gameThread.join();
-    return game.getLevel() + 1; // the game thread has stopped, so reading `game` is safe
+// Game over / victory card. Returns true when "Back to menu" is clicked.
+bool runEndCard(const Game& g, int highScore, HoverAnim& anim, Pointer& ptr, float dt, float time, float shown) {
+    const int W = GetScreenWidth();
+    const int H = GetScreenHeight();
+    const float a = Clamp(shown * 2.0f, 0.0f, 1.0f);
+    DrawRectangle(0, 0, W, H, fade(theme::bg0, 0.55f * a));
+    const bool won = g.isWon();
+    const Color accent = won ? theme::green : theme::red;
+    const float boxH = g.isInfinite() ? 300.0f : 250.0f; // infinity adds the record line
+    const Rectangle box = {W / 2.0f - 260, H / 2.0f - boxH / 2 + (1.0f - a) * 30, 520, boxH};
+    drawGlow({box.x + 260, box.y + boxH / 2}, 420, accent, 0.18f * a);
+    // The fallen core sits on top of the card when the game is lost
+    if (!won) drawCoreImage({box.x + 260, box.y - 70}, 190, true, fade(WHITE, a));
+    drawPanel(box, fade({22, 24, 44, 250}, a), fade(accent, 0.7f * a), 18);
+    drawTextCentered(won ? "VICTORY" : "CORE DESTROYED", {box.x + 260, box.y + 64}, 46, fade(accent, a));
+    string sub = won ? "all three levels cleared" : "the enemies broke through";
+    if (g.isInfinite()) sub = "you reached level " + to_string(g.getLevel() + 1);
+    drawTextCentered(sub, {box.x + 260, box.y + 112}, 20, fade(theme::textMid, a), false);
+    if (g.isInfinite()) {
+        const bool best = g.getLevel() + 1 > highScore;
+        drawTextCentered(best ? "NEW BEST!" : "best: level " + to_string(highScore), {box.x + 260, box.y + 150},
+                         best ? 26.0f : 18.0f, fade(best ? mix(theme::green, WHITE, 0.3f + 0.3f * sinf(time * 6.0f)) : theme::textLo, a));
+    }
+    const Rectangle btn = {box.x + 160, box.y + boxH - 90, 200, 46};
+    return textButton(btn, "Back to menu", accent, anim, ptr, dt);
+}
+
+// Screen areas of the game screen, from the window size
+struct GameLayout {
+    Rectangle topBar;
+    Rectangle boardArea;
+    Rectangle panel;
+    BoardLayout board;
+};
+
+GameLayout layoutGame(int rows, int cols) {
+    const float W = (float)GetScreenWidth();
+    const float H = (float)GetScreenHeight();
+    const float margin = 22;
+    const float panelW = 320;
+    const float topH = 62;
+    const float hintH = 30;
+    GameLayout L;
+    L.topBar = {margin, 0, W - 2 * margin, topH};
+    L.boardArea = {margin, topH, W - panelW - 3 * margin, H - topH - hintH};
+    L.panel = {W - panelW - margin, topH + 4, panelW, H - topH - hintH};
+    L.board = fitBoard(L.boardArea, rows, cols, 22);
+    return L;
+}
+
+// Play one game (story or infinity) until the player goes back to the menu.
+// Returns the score: the level reached (1-based). `quit` is set when the window is closed.
+int runGame(bool infinite, int highScore, bool& quit) {
+    GameSession session(infinite);
+    Scene scene;
+    Modes modes;
+    UpgradeDialog dialog;
+    HoverAnim panelAnims[4];
+    HoverAnim endAnim;
+    float endShown = 0.0f;
+    // Pressing on an item starts a drag. Letting go on another wall moves it there for free;
+    // letting go on the same cell (a plain click) opens the upgrade dialog instead.
+    pair<int, int> dragFrom = {-1, -1};
+    bool dragged = false; // the mouse has left dragFrom since the press
+
+    while (true) {
+        if (WindowShouldClose()) {
+            quit = true;
+            break;
+        }
+        const float dt = GetFrameTime();
+        const double now = GetTime();
+        const float time = (float)now;
+        const shared_ptr<const Game> g = session.latest();
+        scene.update(g, now);
+        scene.step(dt);
+        const auto& maze = g->getMaze();
+        const int rowsN = (int)maze.size();
+        const int colsN = (int)maze[0].size();
+        const GameLayout L = layoutGame(rowsN, colsN);
+        const bool ended = g->isGameOver() || g->isWon();
+        endShown = ended ? endShown + dt : 0.0f;
+
+        // Keyboard
+        bool toMenu = false;
+        if (dialog.open) {
+            if (IsKeyPressed(KEY_ESCAPE)) dialog.open = false;
+        } else {
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                if (modes.any()) modes.clear();
+                else toMenu = true;
+            }
+            if (IsKeyPressed(KEY_Q)) toMenu = true;
+            if (!ended) {
+                if (IsKeyPressed(KEY_ONE)) modes.toggle(modes.turret);
+                if (IsKeyPressed(KEY_TWO)) modes.toggle(modes.chain);
+                if (IsKeyPressed(KEY_THREE)) modes.toggle(modes.breaking);
+                if (IsKeyPressed(KEY_FOUR) && g->canExpandCap()) session.orderExpandCap();
+            }
+        }
+        if (toMenu) break;
+
+        // Mouse on the maze (blocked while a dialog or the end card is up)
+        const bool dialogWasOpen = dialog.open;
+        Pointer ptr = readPointer();
+        Pointer gamePtr = ptr;
+        gamePtr.blocked = dialog.open || ended;
+        if (gamePtr.blocked) gamePtr.left = gamePtr.right = false;
+
+        pair<int, int> hover = {-1, -1};
+        int r = -1, c = -1;
+        if (!gamePtr.blocked && screenToCell(L.board, gamePtr.pos, rowsN, colsN, r, c)) hover = {r, c};
+
+        if (gamePtr.right && modes.any()) {
+            modes.clear();
+            gamePtr.right = false;
+        }
+        if (gamePtr.left && hover.first >= 0) {
+            if (modes.breaking) {
+                // Break mode stays on, so the player can keep breaking items
+                if (maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN) session.orderBreak(hover);
+                gamePtr.left = false;
+            } else if (modes.turret || modes.chain) {
+                // Placing stays on, so the player can keep ordering the same item
+                const int kind = modes.turret ? Game::TURRET : Game::CHAIN;
+                if (g->canBuildAt(r, c) && g->canAfford(kind) && g->hasItemRoom()) session.orderBuild(kind, hover);
+                gamePtr.left = false;
+            } else if (maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN) {
+                dragFrom = hover;
+                dragged = false;
+                gamePtr.left = false;
+            }
+        }
+
+        // Dragging an item. It is called off by a tool, a right click, a dialog / end card,
+        // or the item disappearing (the game thread may have changed the maze).
+        if (dragFrom.first >= 0) {
+            const int kindFrom = maze[dragFrom.first][dragFrom.second];
+            if (gamePtr.blocked || modes.any() || gamePtr.right || (kindFrom != Game::TURRET && kindFrom != Game::CHAIN)) {
+                dragFrom = {-1, -1};
+                gamePtr.right = false;
+            } else {
+                if (hover.first >= 0 && hover != dragFrom) dragged = true;
+                if (gamePtr.leftUp) {
+                    if (!dragged) {
+                        if (g->canUpgrade(dragFrom.first, dragFrom.second)) {
+                            dialog.open = true;
+                            dialog.cell = dragFrom;
+                            dialog.forTurret = kindFrom == Game::TURRET;
+                            dialog.cards[0] = dialog.cards[1] = HoverAnim{};
+                        }
+                    } else if (hover.first >= 0 && hover != dragFrom && g->canBuildAt(r, c) &&
+                               g->getMoveCooldown(dragFrom.first, dragFrom.second) == 0) {
+                        session.orderMove(dragFrom, hover);
+                    }
+                    dragFrom = {-1, -1};
+                } else if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                    dragFrom = {-1, -1}; // the release happened while the window lost focus
+                }
+            }
+        }
+        const bool moving = dragFrom.first >= 0 && dragged;
+        if (hover.first >= 0 && !modes.any() && (maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN)) gamePtr.hand = true;
+        if (ended) modes.clear();
+
+        BuildPreview preview;
+        preview.kind = modes.turret ? Game::TURRET : modes.chain ? Game::CHAIN : Game::SPACE;
+        preview.cell = hover;
+        preview.affordable = g->canAfford(preview.kind) && g->hasItemRoom();
+        preview.buildable = hover.first >= 0 && g->canBuildAt(hover.first, hover.second);
+        preview.breaking = modes.breaking;
+        if (dialog.open) preview.upgrading = dialog.cell;
+        if (moving) {
+            // A move costs nothing, so it is always "affordable"
+            preview.kind = maze[dragFrom.first][dragFrom.second];
+            preview.affordable = true;
+            preview.moving = dragFrom;
+            if (g->getMoveCooldown(dragFrom.first, dragFrom.second) > 0) preview.buildable = false; // drawn as a red "can't drop here" cell
+        }
+
+        BeginDrawing();
+        ClearBackground(theme::bg0);
+        drawBackground(time);
+        scene.draw(L.board, preview, now);
+        drawTopBar(L.topBar, *g, time);
+        const PanelResult pr = drawSidePanel(L.panel, *g, modes, statusFor(*g, modes, preview), highScore,
+                                             panelAnims, gamePtr, dt, time);
+        if (pr.toggleTurret) modes.toggle(modes.turret);
+        if (pr.toggleChain) modes.toggle(modes.chain);
+        if (pr.toggleBreak) modes.toggle(modes.breaking);
+        if (pr.expandCap) session.orderExpandCap();
+        drawTextCentered("[1] turret    [2] chain    [3] break    [4] expand cap    click an item: upgrade    drag an item: move (free)    "
+                         "right click / Esc: cancel    Q: menu",
+                         {L.boardArea.x + L.boardArea.width / 2, (float)GetScreenHeight() - 18}, 15, theme::textLo, false);
+
+        bool hand = gamePtr.hand;
+        if (dialog.open) {
+            ptr.hand = false;
+            // The click that opened the dialog must not also count as a click outside it
+            if (!dialogWasOpen) ptr.left = ptr.right = false;
+            runUpgradeDialog(dialog, *g, session, ptr, dt, time);
+            hand = ptr.hand;
+        } else if (ended) {
+            ptr.hand = false;
+            if (runEndCard(*g, highScore, endAnim, ptr, dt, time, endShown)) toMenu = true;
+            hand = ptr.hand;
+        }
+        if (moving && !dialog.open && !ended) SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL);
+        else SetMouseCursor(hand ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+        EndDrawing();
+        if (toMenu) break;
+    }
+    SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+    return session.levelReached();
+}
+
+// MENU_
+enum MenuChoice { MENU_STORY = 0, MENU_INFINITY = 1, MENU_QUIT = 2 };
+
+// The menu backdrop is a live infinity game; this autopilot gives it something to watch
+// by ordering turrets and chains near the core and upgrading them now and then
+void demoAutopilot(GameSession& session, const Game& g, mt19937& rng) {
+    const auto& maze = g.getMaze();
+    const auto core = g.getCore();
+    uniform_int_distribution<int> rowD(0, (int)maze.size() - 1);
+    uniform_int_distribution<int> colD(0, (int)maze[0].size() - 1);
+    for (int attempt = 0; attempt < 60; attempt++) {
+        const int r = rowD(rng);
+        const int c = colD(rng);
+        const int d = abs(r - core.first) + abs(c - core.second);
+        if (g.canUpgrade(r, c) && g.getMoney() >= 15 && rng() % 4 == 0) {
+            const int up = maze[r][c] == Game::CHAIN ? Game::UPGRADE_FENCE
+                         : rng() % 2 ? Game::UPGRADE_SNIPER : Game::UPGRADE_LMG;
+            session.orderUpgrade({r, c}, up);
+            return;
+        }
+        if (!g.hasItemRoom()) {
+            if (g.canExpandCap()) session.orderExpandCap();
+            return;
+        }
+        if (d < 3 || d > 12 || !g.canBuildAt(r, c) || g.getPlayer().hasJobAt(r, c)) continue;
+        const int kind = rng() % 3 == 0 ? Game::CHAIN : Game::TURRET;
+        if (g.canAfford(kind)) session.orderBuild(kind, {r, c});
+        return;
+    }
+}
+
+// A big menu button: title and description, lit up in its own colour while selected
+bool menuButton(Rectangle r, const string& title, const string& desc, Color accent, bool selected,
+                HoverAnim& anim, Pointer& ptr, float dt) {
+    anim.step(selected, dt);
+    const float v = anim.v;
+    Rectangle rr = r;
+    rr.x += 10.0f * v;
+    if (v > 0.01f) drawGlow({rr.x + rr.width / 2, rr.y + rr.height / 2}, rr.width * 0.6f, accent, 0.2f * v);
+    drawPanel(rr, mix(theme::panel, accent, 0.04f + 0.20f * v), mix(theme::panelEdge, accent, v), 16);
+    DrawRectangleRounded({rr.x + 8, rr.y + 14, 5, rr.height - 28}, 1.0f, 4, fade(accent, 0.3f + 0.7f * v));
+    DrawPoly({rr.x + 34, rr.y + rr.height / 2}, 3, 9 * v + 0.01f, 0, fade(accent, v));
+    drawText(title, {rr.x + 32 + 22 * v, rr.y + 15}, 30, mix(theme::textMid, accent, v));
+    drawText(desc, {rr.x + 33 + 22 * v, rr.y + 52}, 17, mix(theme::textLo, theme::textHi, v * 0.8f), false);
+    if (ptr.over(r)) ptr.hand = true;
+    return ptr.clicked(r);
+}
+
+// Show the menu until the player picks something. Returns a MenuChoice.
+int runMenu(int highScore) {
+    unique_ptr<GameSession> demo = make_unique<GameSession>(true);
+    Scene scene;
+    scene.setBanners(false);
+    mt19937 rng(random_device{}());
+    float nextOrder = 0.5f;
+    int selected = 0;
+    HoverAnim anims[3];
+    const string bestText = highScore > 0 ? "endless levels  -  best: level " + to_string(highScore) : "endless levels  -  no record yet";
+
+    while (!WindowShouldClose()) {
+        const float dt = GetFrameTime();
+        const double now = GetTime();
+        const float time = (float)now;
+
+        shared_ptr<const Game> g = demo->latest();
+        if (g->isGameOver() || g->getLevel() >= 6) { // start a fresh backdrop
+            demo = make_unique<GameSession>(true);
+            scene = Scene();
+            scene.setBanners(false);
+            g = demo->latest();
+        }
+        scene.update(g, now);
+        scene.step(dt);
+        nextOrder -= dt;
+        if (nextOrder <= 0.0f) {
+            demoAutopilot(*demo, *g, rng);
+            nextOrder = 0.8f;
+        }
+
+        if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) selected = (selected + 2) % 3;
+        if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) selected = (selected + 1) % 3;
+        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) return selected;
+        if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_ESCAPE)) return MENU_QUIT;
+
+        const float W = (float)GetScreenWidth();
+        const float H = (float)GetScreenHeight();
+        const auto& maze = g->getMaze();
+        const BoardLayout board = fitBoard({0, 0, W, H}, (int)maze.size(), (int)maze[0].size(), 40);
+
+        BeginDrawing();
+        ClearBackground(theme::bg0);
+        drawBackground(time);
+        scene.draw(board, BuildPreview{}, now, false);
+        // Dim the backdrop, darker towards the middle column where the menu sits
+        DrawRectangle(0, 0, (int)W, (int)H, fade(theme::bg0, 0.55f));
+        DrawRectangleGradientH(0, 0, (int)(W / 2), (int)H, fade(theme::bg0, 0.0f), fade(theme::bg0, 0.6f));
+        DrawRectangleGradientH((int)(W / 2), 0, (int)(W / 2) + 1, (int)H, fade(theme::bg0, 0.6f), fade(theme::bg0, 0.0f));
+
+        // Title
+        const float ty = H * 0.17f;
+        const float tsize = min(96.0f, W / 12.0f);
+        const float w1 = measureText("SHIFTING ", tsize).x;
+        const float w2 = measureText("MAZE", tsize).x;
+        const float tx = W / 2 - (w1 + w2) / 2;
+        drawGlow({W / 2, ty + tsize / 2}, (w1 + w2) * 0.65f, theme::wallGlow, 0.25f);
+        drawText("SHIFTING ", {tx + 3, ty + 5}, tsize, fade(BLACK, 0.5f));
+        drawText("MAZE", {tx + w1 + 3, ty + 5}, tsize, fade(BLACK, 0.5f));
+        drawText("SHIFTING ", {tx, ty}, tsize, theme::textHi);
+        drawText("MAZE", {tx + w1, ty}, tsize, theme::gold);
+        const Vector2 gem = {W / 2, ty - 26};
+        drawGlow(gem, 50, theme::gold, 0.5f);
+        DrawPoly(gem, 4, 16, time * 40.0f, theme::gold);
+        DrawPoly(gem, 4, 7, -time * 60.0f, WHITE);
+        drawTextCentered("defend the core while the maze rewires itself", {W / 2, ty + tsize + 18}, 22, theme::textMid, false);
+
+        // Buttons
+        Pointer ptr = readPointer();
+        const float bw = 500;
+        const float bh = 92;
+        const float by = H * 0.43f;
+        const Rectangle rects[3] = {
+            {W / 2 - bw / 2, by, bw, bh},
+            {W / 2 - bw / 2, by + bh + 18, bw, bh},
+            {W / 2 - bw / 2, by + 2 * (bh + 18), bw, bh},
+        };
+        for (int i = 0; i < 3; i++)
+            if (CheckCollisionPointRec(ptr.pos, rects[i]) && Vector2Length(GetMouseDelta()) > 0.0f) selected = i;
+        int choice = -1;
+        if (menuButton(rects[0], "STORY MODE", "3 levels  -  clear them all to win", theme::gold, selected == 0, anims[0], ptr, dt)) choice = MENU_STORY;
+        if (menuButton(rects[1], "INFINITY MODE", bestText, theme::magenta, selected == 1, anims[1], ptr, dt)) choice = MENU_INFINITY;
+        if (menuButton(rects[2], "QUIT", "leave the game", theme::red, selected == 2, anims[2], ptr, dt)) choice = MENU_QUIT;
+
+        drawTextCentered("Up / Down or mouse: choose     Enter / click: start     Q: quit",
+                         {W / 2, H - 34}, 16, theme::textLo, false);
+        SetMouseCursor(ptr.hand ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+        EndDrawing();
+        if (choice >= 0) {
+            SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+            return choice;
+        }
+    }
+    return MENU_QUIT;
 }
 
 int main() {
-    // Fullscreen interactive screen: redraws at the right size whenever the terminal is resized
-    auto screen = ftxui::ScreenInteractive::Fullscreen();
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_WINDOW_HIGHDPI);
+    InitWindow(1440, 900, "Shifting Maze");
+    SetWindowMinSize(1100, 760);
+    SetExitKey(KEY_NULL); // Esc is handled by the game (cancel / back to the menu)
+    SetTargetFPS(60);
+    loadFonts();
+    loadCoreImages();
+    loadEnemyImages();
 
     int highScore = loadHighScore();
 
-    // Menu -> game -> back to the menu, until the player quits from the menu.
+    // Menu -> game -> back to the menu, until the player quits or closes the window.
     // After an infinity game, a better score is written to the high score file.
-    for (int choice = runMenu(screen, highScore); choice != MENU_QUIT; choice = runMenu(screen, highScore)) {
+    bool quit = false;
+    while (!quit) {
+        const int choice = runMenu(highScore);
+        if (choice == MENU_QUIT) break;
         const bool infinite = choice == MENU_INFINITY;
-        const int score = runGame(screen, infinite, highScore);
+        const int score = runGame(infinite, highScore, quit);
         if (infinite && score > highScore) {
             highScore = score;
             if (!saveHighScore(highScore))
                 cerr << "Could not save the high score to " << HIGHSCORE_FILE << endl;
         }
     }
+
+    unloadEnemyImages();
+    unloadCoreImages();
+    unloadFonts();
+    CloseWindow();
     return 0;
 }

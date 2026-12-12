@@ -87,8 +87,9 @@ bool Player::update(int tick, BuildJob& done){
     return finished;
 }
 
-Enemy::Enemy(int health, int r, int c, int speed, int reward): Character(health, r, c, speed){
+Enemy::Enemy(int health, int r, int c, int speed, int reward, int spawn): Character(health, r, c, speed){
     this->reward = reward;
+    this->spawn = spawn;
 }
 
 
@@ -448,7 +449,9 @@ void Game::spawnEnemy(){
     int idx = pick(rng);
     int r = spawns[idx].first;
     int c = spawns[idx].second;
-    this->enemies.push_back(Enemy(levelHealth(), r, c, levelSpeed(), levelReward()));
+    Enemy enemy(levelHealth(), r, c, levelSpeed(), levelReward(), idx);
+    enemy.setId(nextEnemyId++);
+    this->enemies.push_back(enemy);
 }
 
 // Levels past the story table (only reached in infinity mode), 0 inside the story levels
@@ -591,14 +594,14 @@ bool Game::buildAt(int kind, int r, int c){
 
 // OLD: Build a turret right away (no builder)
 bool Game::placeTurret(int r, int c){
-    if (!canAfford(TURRET) || !buildAt(TURRET, r, c)) return false;
+    if (!canAfford(TURRET) || !hasItemRoom() || !buildAt(TURRET, r, c)) return false;
     money -= TURRET_COST;
     return true;
 }
 
 // OLD: Build a chain right away (no builder)
 bool Game::placeChain(int r, int c){
-    if (!canAfford(CHAIN) || !buildAt(CHAIN, r, c)) return false;
+    if (!canAfford(CHAIN) || !hasItemRoom() || !buildAt(CHAIN, r, c)) return false;
     money -= CHAIN_COST;
     return true;
 }
@@ -607,12 +610,21 @@ bool Game::placeChain(int r, int c){
 // queue more than it can pay for; it is refunded if the build fails later.
 bool Game::orderBuild(int kind, int r, int c){
     if (kind != TURRET && kind != CHAIN) return false;
-    if (!canBuildAt(r, c) || player.hasJobAt(r, c) || !canAfford(kind)) return false;
+    if (!canBuildAt(r, c) || player.hasJobAt(r, c) || !canAfford(kind) || !hasItemRoom()) return false;
     money -= costOf(kind);
     BuildJob job;
     job.kind = kind;
     job.cell = {r, c};
     player.order(job);
+    return true;
+}
+
+// Expand the item cap by ITEM_CAP_STEP slots. The fee grows with every expansion
+// (10, 20, ..., 100) and the cap can be expanded ITEM_CAP_MAX_EXPANSIONS times.
+bool Game::expandCap(){
+    if (!canExpandCap()) return false;
+    money -= capExpandCost();
+    capExpansions++;
     return true;
 }
 
@@ -637,8 +649,46 @@ bool Game::breakItem(int r, int c){
     }
 
     maze[r][c] = WALL;
+    moveCooldowns.erase(cell); // a new item built here starts free to move
     money += refundOf(kind);
     return true;
+}
+
+// Move a turret or chain to another wall block. It keeps its upgrade and cooldown and
+// costs nothing: the old cell turns back into a plain wall, the new one takes the item.
+// Moving starts the item's own MOVE_COOLDOWN, during which that item can't be moved again.
+bool Game::moveItem(int fromR, int fromC, int toR, int toC){
+    if (getMoveCooldown(fromR, fromC) > 0) return false;
+    if (fromR < 0 || fromR >= n || fromC < 0 || fromC >= m) return false;
+    const int kind = maze[fromR][fromC];
+    if (kind != TURRET && kind != CHAIN) return false;
+    if (!canBuildAt(toR, toC) || player.hasJobAt(toR, toC)) return false;
+
+    const pair<int, int> from = {fromR, fromC};
+    for (int i = 0; i < (int)items.size(); i++){
+        if (items[i]->getPos() == from){
+            // A new object: snapshots still holding the old one are untouched
+            shared_ptr<Item> moved = items[i]->clone();
+            moved->setPos(toR, toC);
+            items[i] = moved;
+            break;
+        }
+    }
+    // The chain's glow stays behind with the old cell otherwise
+    for (int i = 0; i < (int)slows.size(); ){
+        if (slows[i].from == from) slows.erase(slows.begin() + i);
+        else i++;
+    }
+    maze[fromR][fromC] = WALL;
+    maze[toR][toC] = kind;
+    moveCooldowns.erase(from);
+    moveCooldowns[{toR, toC}] = MOVE_COOLDOWN; // the cooldown travels with the item
+    return true;
+}
+
+int Game::getMoveCooldown(int r, int c) const{
+    auto it = moveCooldowns.find({r, c});
+    return it == moveCooldowns.end() ? 0 : it->second;
 }
 
 const Item* Game::itemAt(int r, int c) const{
@@ -784,6 +834,11 @@ void Game::enemiesReachCore(){
 void Game::loop(){
     this_thread::sleep_for(chrono::milliseconds(100));
     if (gameOver || won) return; // the game is frozen once it is lost or won
+    // Count every item's move cooldown down, forgetting the ones that are done
+    for (auto it = moveCooldowns.begin(); it != moveCooldowns.end(); ){
+        if (--it->second <= 0) it = moveCooldowns.erase(it);
+        else ++it;
+    }
     ageAttacks();
     ageSlows();
     ageShifts();
