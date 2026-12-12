@@ -559,11 +559,23 @@ vector<int> Game::enemyFindPath(const Enemy& enemy) const{
 }
 
 
-// Put a turret or chain on a wall block, without charging for it.
-// Turrets and chains can only be built on wall blocks.
-bool Game::buildAt(int kind, int r, int c){
+// Every spawn point is kept clear of items in a square of SPAWN_SAFE_RADIUS around it
+bool Game::nearSpawn(int r, int c) const{
+    for (const pair<int, int>& s : spawns)
+        if (abs(r - s.first) <= SPAWN_SAFE_RADIUS && abs(c - s.second) <= SPAWN_SAFE_RADIUS)
+            return true;
+    return false;
+}
+
+// Turrets and chains can only be built on wall blocks away from the spawn points
+bool Game::canBuildAt(int r, int c) const{
     if (r < 0 || r >= n || c < 0 || c >= m) return false;
-    if (maze[r][c] != WALL) return false;
+    return maze[r][c] == WALL && !nearSpawn(r, c);
+}
+
+// Put a turret or chain on a wall block, without charging for it.
+bool Game::buildAt(int kind, int r, int c){
+    if (!canBuildAt(r, c)) return false;
     if (kind == TURRET) {
         maze[r][c] = TURRET;
         items.push_back(make_shared<Turret>(itemType[0], r, c, TURRET_RANGE, TURRET_DAMAGE, TURRET_COOLDOWN)); // Polymorphism
@@ -595,8 +607,7 @@ bool Game::placeChain(int r, int c){
 // queue more than it can pay for; it is refunded if the build fails later.
 bool Game::orderBuild(int kind, int r, int c){
     if (kind != TURRET && kind != CHAIN) return false;
-    if (r < 0 || r >= n || c < 0 || c >= m) return false;
-    if (maze[r][c] != WALL || player.hasJobAt(r, c) || !canAfford(kind)) return false;
+    if (!canBuildAt(r, c) || player.hasJobAt(r, c) || !canAfford(kind)) return false;
     money -= costOf(kind);
     BuildJob job;
     job.kind = kind;

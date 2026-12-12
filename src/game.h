@@ -186,6 +186,9 @@ const int FENCE_SLOW = 3;
 const int FENCE_DAMAGE = 1;
 // Percentage of an item's cost given back when it is broken
 const int BREAK_REFUND_PERCENT = 80;
+// No turret / chain may be built within this many cells of an enemy spawn point
+// (counting diagonals, so radius 2 keeps a 5x5 square around each spawn clear)
+const int SPAWN_SAFE_RADIUS = 4;
 // tick wraps at this value
 const int TICK_CYCLE = 2520;
 // Maze shifting (Origin Shift): how often a shift starts, how many origin moves it makes,
@@ -318,6 +321,8 @@ public:
     bool placeTurret(int r, int c);
     bool placeChain(int r, int c);
 
+    bool nearSpawn(int r, int c) const;   // within SPAWN_SAFE_RADIUS of any spawn point
+    bool canBuildAt(int r, int c) const;  // a wall block that isn't near a spawn
     bool orderBuild(int kind, int r, int c); // pay now, the player flies over and builds it
     const Player& getPlayer() const { return player; }
 

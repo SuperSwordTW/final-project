@@ -139,6 +139,7 @@ struct BuildPreview {
     int kind = Game::SPACE;         // Game::TURRET, Game::CHAIN, or Game::SPACE when not placing
     pair<int, int> cell = {-1, -1}; // hovered maze cell, {-1, -1} when the mouse is off the maze
     bool affordable = true;         // false when the player hasn't got enough money for the item
+    bool buildable = false;         // the hovered cell is a wall that isn't near a spawn point
     bool breaking = false;          // true in break mode: the hovered item is marked for removal
     pair<int, int> upgrading = {-1, -1}; // turret whose upgrade dialog is open, {-1, -1} if none
 };
@@ -188,7 +189,7 @@ void renderBlueprint(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& is
     using namespace ftxui;
     if (preview.kind == Game::SPACE || preview.cell.first < 0) return;
     const auto [pr, pc] = preview.cell;
-    const bool valid = maze[pr][pc] == Game::WALL;
+    const bool valid = preview.buildable;
 
     if (i == pr && j == pc) {
         if (valid && !preview.affordable) {
@@ -715,7 +716,7 @@ int loadHighScore() {
 
 // Overwrite the file with a new high score. Returns false if it couldn't be written.
 bool saveHighScore(int score) {
-    ofstream out(HIGHSCORE_FILE, ios::trunc);
+    ofstream out(HIGHSCORE_FILE);
     if (!out) return false;
     out << score << '\n';
     return (bool)out;
@@ -929,6 +930,7 @@ int runGame(ftxui::ScreenInteractive& screen, bool infinite, int highScore) {
         preview.kind = placingTurret ? Game::TURRET : placingChain ? Game::CHAIN : Game::SPACE;
         preview.cell = hoverCell;
         preview.affordable = current->canAfford(preview.kind);
+        preview.buildable = hoverCell.first >= 0 && current->canBuildAt(hoverCell.first, hoverCell.second);
         preview.breaking = placingBreak;
         if (showUpgrade) preview.upgrading = upgradeCell;
 
@@ -941,6 +943,9 @@ int runGame(ftxui::ScreenInteractive& screen, bool infinite, int highScore) {
             if (refund > 0) status = text("Break: +$" + to_string(refund)) | bold | color(Color::RGB(255, 210, 60)) | center;
             else status = text("Breaking: click an item") | color(Color::RGB(255, 120, 120)) | center;
         }
+        if (preview.kind != Game::SPACE && hoverCell.first >= 0 &&
+            current->nearSpawn(hoverCell.first, hoverCell.second))
+            status = text("Too close to a spawn!") | bold | color(Color::RGB(255, 90, 90)) | center;
         if (!preview.affordable) status = text("Not enough money!") | bold | color(Color::RGB(255, 90, 90)) | center;
         if (current->isGameOver())
             status = text(current->isInfinite() ? "GAME OVER - reached level " + to_string(current->getLevel() + 1)
@@ -1002,7 +1007,7 @@ int runGame(ftxui::ScreenInteractive& screen, bool infinite, int highScore) {
             // player can keep ordering the same item.
             if (placing && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0) {
                 const int kind = placingTurret ? Game::TURRET : Game::CHAIN;
-                if (maze[r][c] == Game::WALL && snapshot->canAfford(kind)) {
+                if (snapshot->canBuildAt(r, c) && snapshot->canAfford(kind)) {
                     BuildJob job;
                     job.kind = kind;
                     job.cell = {r, c};
