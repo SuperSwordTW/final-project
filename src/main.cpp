@@ -16,733 +16,10 @@
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include <deque>
+#include <fstream>
+#include "game.h"
 using namespace std;
-
-const string enemyType[] = {"a", "b", "c", "d"};
-const string itemType[] = {"Turret", "Chain", "", ""};
-
-class Character {
-protected:
-    string name;
-    int health;
-    int x;
-    int y;
-    int speed; // The smaller the number the faster
-public:
-    Character(int health, int x, int y, int speed);
-    void move(int dr, int dc); // move by an offset of dir
-    bool alive() const;
-    virtual int getSpeed() const;
-};
-
-Character::Character(int health, int x, int y, int speed){
-    this->health = health;
-    this->x = x;
-    this->y = y;
-    this->speed = speed;
-}
-
-void Character::move(int dr, int dc){
-    this->x += dr;
-    this->y += dc;
-}
-
-bool Character::alive() const{
-    return (this->health > 0);
-}
-
-int Character::getSpeed() const{
-    return this->speed;
-}
-
-class Player : public Character {
-private:
-
-
-public:
-
-};
-
-class Enemy : public Character {
-private:
-    int slowness = 0; // Speed used while slowed, 0 = not slowed
-    int reward;
-public:
-    Enemy(int health, int r, int c, int speed, int reward);
-    pair<int, int> getPos() const;
-    bool hurt(int damage); // 1 Alive, 0 Dead
-    void slow(int amount);
-    void clearSlow();
-    bool isSlowed() const;
-    int getSpeed() const;
-    int getReward() const { return reward; }
-};
-
-Enemy::Enemy(int health, int r, int c, int speed, int reward = 1): Character(health, r, c, speed){
-    this->reward = reward;
-}
-
-
-pair<int, int> Enemy::getPos() const{
-    return {this->x, this->y};
-}
-
-// False: dead, True: still alive
-bool Enemy::hurt(int damage){
-    if (this->health - damage <= 0){
-        this->health = 0;
-        return false;
-    } 
-    this->health -= damage;
-    return true;
-}
-
-// Several chains can reach the same enemy: the strongest slow wins
-void Enemy::slow(int amount){
-    this->slowness = max(this->slowness, amount);
-}
-
-void Enemy::clearSlow(){
-    this->slowness = 0;
-}
-
-bool Enemy::isSlowed() const{
-    return slowness > 1;
-}
-
-// A slow can only make the enemy slower, never faster than its base speed
-int Enemy::getSpeed() const{
-    return isSlowed() ? (int)(speed * slowness / 1.2) : speed;
-}
-
-class Item {
-protected:
-    string name;
-    int x;
-    int y;
-    int attackDist;
-
-public:
-    Item(string name, int r, int c, int attackDist);
-    virtual ~Item() = default;
-
-    virtual bool attack(Enemy& target) const = 0;
-    pair<int, int> getPos() const { return {x, y}; }
-    string getName() const { return name; }
-    //virtual bool upgrade(); // TODO
-};
-
-Item::Item(string name, int r, int c, int attackDist){
-    this->name = name;
-    this->x = r;
-    this->y = c;
-    this->attackDist = attackDist;
-}
-
-class Turret : public Item {
-private:
-    int damage;
-
-
-public:
-
-    Turret(string name, int r, int c, int attackDist, int damage) : Item(name, r, c, attackDist), damage(damage) {}
-    bool attack(Enemy& target) const;
-};
-
-bool Turret::attack(Enemy& target) const{
-    if (abs(x - target.getPos().first) + abs(y - target.getPos().second) > attackDist) return false;
-    target.hurt(damage);
-    return true;
-}
-
-class Chain : public Item {
-private:
-    int slowAmount; // speed the target is slowed to (bigger = slower)
-
-public:
-    Chain(string name, int r, int c, int attackDist, int slowAmount): Item(name, r, c, attackDist), slowAmount(slowAmount) {}
-    bool attack(Enemy& target) const;
-};
-
-// Slow the target if it is in range. Returns true if it was slowed.
-bool Chain::attack(Enemy& target) const{
-    if (abs(x - target.getPos().first) + abs(y - target.getPos().second) > attackDist) return false;
-    target.slow(slowAmount);
-    return true;
-}
-
-// CONST_
-// Default values
-const int TURRET_RANGE = 3; // Manhattan distance
-const int TURRET_DAMAGE = 1;
-const int CHAIN_RANGE = 3; // Manhattan distance
-const int CHAIN_SLOW = 2;
-// tick wraps at this value
-const int TICK_CYCLE = 2520;
-// How many passages shiftMaze() moves each time it is called
-const int MAZE_SHIFTS = 10;
-// How many enemies may reach the core before the game is lost
-const int CORE_HEALTH = 10;
-
-// One turret shot, kept for a few ticks so it can be drawn as a fading flash
-struct AttackEffect {
-    pair<int, int> from; // turret cell
-    pair<int, int> to;   // cell the enemy was in when it was hit
-    int age;             // ticks since the shot, 0 = this tick
-};
-const int ATTACK_EFFECT_TICKS = 3; // how many ticks a shot stays visible
-
-// One chain firing, kept for a few ticks so the chain can be drawn pulsing.
-// The slowed enemies themselves are drawn from Enemy::isSlowed(), at their current cell.
-struct SlowEffect {
-    pair<int, int> from; // chain cell
-    int age;             // ticks since the chain last slowed someone, 0 = this tick
-};
-const int SLOW_EFFECT_TICKS = 3;
-
-// One passage changed by shiftMaze(), kept for a few ticks so the change can be drawn:
-// a closed passage flashes as its new wall rises, an opened one crumbles away.
-struct ShiftEffect {
-    pair<int, int> cell; // the connector that changed
-    bool opened;         // true = wall knocked down, false = passage walled up
-    int age;             // ticks since the shift, 0 = this tick
-};
-const int SHIFT_EFFECT_TICKS = 6;
-
-// LEVEL_ design
-// Maze size?
-// 1: 1 enemy spawn point, 15 enemies, normal speed
-// 2: 2 enemy spawn point, 30 enemies, faster
-// 3: 4 enemy spawn point, 60 enemies, faster
-
-const int LEVEL_SPAWN_POINT[3] = {0, 1, 3};
-const int LEVEL_ENEMIES_COUNT[3] = {15, 30, 60};
-const int LEVEL_SPEED[3] = {5, 3, 2};
-const int LEVEL_HEALTH[3] = {20, 30, 45};
-
-class Game {
-private:
-    int TURRET_COST = 10;
-    int CHAIN_COST = 5;
-    int ENEMY_SPAWN_RATE = 20;
-
-    int level = 0;
-
-    const int dr[5] = {0, -1, 1, 0, 0};
-    const int dc[5] = {0, 0, 0, -1, 1};
-    vector<vector<int>> maze; // 0 Space, 1 Wall, 2 Core, 3 Spawn, 4 Turret, 5 Chain
-    int n;
-    int m;
-    pair<int, int> core;               // centre cell of the core room
-    vector<pair<int, int>> spawns;     // the four corner spawn points
-    vector<Enemy> enemies;
-    vector<shared_ptr<Item>> items; // pointers, because Item is abstract (polymorphism)
-    vector<AttackEffect> attacks;   // recent shots, drawn by render()
-    vector<SlowEffect> slows;       // recent chain pulses, drawn by render()
-    vector<ShiftEffect> shifts;     // recent maze shifts, drawn by render()
-    int tick = 0; // Game tick, use to control enemy flow
-    int money = 0;
-    int spawnedEnemyCnt = 0;
-    int coreHealth = CORE_HEALTH; // drops by 1 for every enemy that reaches the core
-    bool gameOver = false;        // true once coreHealth hits 0: the game stops ticking
-    bool won = false;             // true once the last level is cleared: the game stops ticking
-
-    void enemiesReachCore();
-
-    void animateAttack(const Item& item, const Enemy& target);
-    void animateSlow(const Item& item);
-    void ageAttacks();
-    void ageSlows();
-    void animateShift(const vector<vector<int>>& before);
-    void ageShifts();
-    
-
-    // Maze shifting helpers
-    bool isPassable(int r, int c) const;
-    bool isConnector(int r, int c) const;
-    vector<vector<bool>> reachableFrom(int sr, int sc) const;
-    bool allReached(const vector<vector<bool>>& reach) const;
-public:
-    enum Cell { SPACE = 0, WALL = 1, CORE = 2, SPAWN = 3, TURRET = 4, CHAIN = 5 };
-
-    Game(int n, int m, int money);
-    void generateMaze();
-    void shiftMaze();
-    const vector<vector<int>>& getMaze() const { return maze; }
-    pair<int, int> getCore() const { return core; }
-    const vector<pair<int, int>>& getSpawns() const { return spawns; }
-    const vector<Enemy>& getEnemies() const { return enemies; }
-    const vector<AttackEffect>& getAttacks() const { return attacks; }
-    const vector<SlowEffect>& getSlows() const { return slows; }
-    const vector<ShiftEffect>& getShifts() const { return shifts; }
-    int getTick() const { return tick; }
-    void spawnEnemy();
-    vector<int> enemyFindPath(const Enemy& enemy) const;
-    bool placeTurret(int r, int c);
-    bool placeChain(int r, int c);
-    int getMoney() const { return money; }
-    int getTurretCost() const { return TURRET_COST; }
-    int getChainCost() const { return CHAIN_COST; }
-    // Cost of building a cell kind (TURRET or CHAIN), 0 for anything else
-    int costOf(int kind) const { return kind == TURRET ? TURRET_COST : kind == CHAIN ? CHAIN_COST : 0; }
-    bool canAfford(int kind) const { return money >= costOf(kind); }
-    int getLevel() const { return level; }
-    int getCoreHealth() const { return coreHealth; }
-    bool isGameOver() const { return gameOver; }
-    bool isWon() const { return won; }
-    bool nextLevel();
-
-    void loop();
-};
-
-Game::Game(int n, int m, int money){
-    this->maze.resize(n);
-    for (int i = 0; i < n; i++){
-        maze[i].resize(m);
-    }
-    this->n = n;
-    this->m = m;
-    this->money = money;
-}
-
-void Game::generateMaze(){
-    // Fill everything with walls. Cells live on odd coordinates;
-    // the even rows/columns between them are walls that can be knocked down.
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < m; j++)
-            maze[i][j] = WALL;
-
-    spawns.clear();
-    if (n < 3 || m < 3) return; // too small for any passage
-
-    static mt19937 rng(random_device{}());
-
-    const int dr[4] = {-2, 2, 0, 0};
-    const int dc[4] = {0, 0, -2, 2};
-
-    // Iterative randomized DFS (explicit stack avoids recursion depth limits)
-    stack<pair<int, int>> st;
-    maze[1][1] = SPACE;
-    st.push({1, 1});
-
-    while (!st.empty()) {
-        auto [r, c] = st.top();
-
-        // Collect unvisited neighbours two steps away
-        vector<int> options;
-        for (int d = 0; d < 4; d++) {
-            int nr = r + dr[d], nc = c + dc[d];
-            if (nr > 0 && nr < n - 1 && nc > 0 && nc < m - 1 && maze[nr][nc] == WALL)
-                options.push_back(d);
-        }
-
-        if (options.empty()) {
-            st.pop(); // dead end: backtrack
-            continue;
-        }
-
-        // Pick a random neighbour, carve the wall between, and move there
-        int d = options[uniform_int_distribution<int>(0, (int)options.size() - 1)(rng)];
-        int nr = r + dr[d], nc = c + dc[d];
-        maze[r + dr[d] / 2][c + dc[d] / 2] = SPACE;
-        maze[nr][nc] = SPACE;
-        st.push({nr, nc});
-    }
-
-    // Core: open a room in the middle of the maze. Its edges are snapped to
-    // odd coordinates so it lines up with the cell grid.
-    const int R = 2;
-    int cr = n / 2, cc = m / 2;
-    int r0 = cr - R, r1 = cr + R, c0 = cc - R, c1 = cc + R;
-    if (r0 % 2 == 0) r0--;
-    if (r1 % 2 == 0) r1++;
-    if (c0 % 2 == 0) c0--;
-    if (c1 % 2 == 0) c1++;
-    r0 = max(r0, 1); r1 = min(r1, n - 2);
-    c0 = max(c0, 1); c1 = min(c1, m - 2);
-    for (int i = r0; i <= r1; i++)
-        for (int j = c0; j <= c1; j++)
-            maze[i][j] = CORE;
-    // Core is the centre
-    core = {cr, cc};
-
-    // Spawns: the four corner cells (the "tips") of the maze.
-    spawns = {{1, 1}, {1, m - 2}, {n - 2, 1}, {n - 2, m - 2}};
-    for (auto [r, c] : spawns)
-        maze[r][c] = SPAWN;
-}
-
-
-// A cell an enemy can stand on
-bool Game::isPassable(int r, int c) const{
-    if (r < 0 || r >= n || c < 0 || c >= m) return false;
-    return maze[r][c] == SPACE || maze[r][c] == CORE || maze[r][c] == SPAWN;
-}
-
-// A connector is the slot between two maze cells (cells live on odd coordinates),
-// so exactly one of its coordinates is even. The outer border is never a connector.
-bool Game::isConnector(int r, int c) const{
-    if (r <= 0 || r >= n - 1 || c <= 0 || c >= m - 1) return false;
-    return (r % 2) != (c % 2);
-}
-
-// The two cells a connector joins: above/below it if its row is even, else left/right
-pair<pair<int, int>, pair<int, int>> connectorSides(int r, int c){
-    if (r % 2 == 0) return {{r - 1, c}, {r + 1, c}};
-    return {{r, c - 1}, {r, c + 1}};
-}
-
-// BFS over passable cells, starting from (sr, sc)
-vector<vector<bool>> Game::reachableFrom(int sr, int sc) const{
-    vector<vector<bool>> reach(n, vector<bool>(m, false));
-    if (!isPassable(sr, sc)) return reach;
-    queue<pair<int, int>> q;
-    reach[sr][sc] = true;
-    q.push({sr, sc});
-    while (!q.empty()) {
-        int r = q.front().first;
-        int c = q.front().second;
-        q.pop();
-        for (int d = 1; d <= 4; d++) {
-            int nr = r + dr[d], nc = c + dc[d];
-            if (!isPassable(nr, nc) || reach[nr][nc]) continue;
-            reach[nr][nc] = true;
-            q.push({nr, nc});
-        }
-    }
-    return reach;
-}
-
-// True if every passable cell was reached
-bool Game::allReached(const vector<vector<bool>>& reach) const{
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < m; j++)
-            if (isPassable(i, j) && !reach[i][j]) return false;
-    return true;
-}
-
-// Shifts the maze: a few open passages are walled up and, where that would cut
-// part of the maze off, a different wall is knocked down to join it back.
-// The maze stays connected, so every spawn (and every enemy) can still reach the core.
-// Turrets and chains are never moved, and a passage with an enemy in it is never closed.
-void Game::shiftMaze(){
-    if (n < 3 || m < 3) return;
-    static mt19937 rng(random_device{}());
-
-    vector<vector<bool>> occupied(n, vector<bool>(m, false));
-    for (const Enemy& e : enemies)
-        occupied[e.getPos().first][e.getPos().second] = true;
-
-    // Open passages that could be walled up, in random order
-    vector<pair<int, int>> openings;
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < m; j++)
-            if (isConnector(i, j) && maze[i][j] == SPACE && !occupied[i][j])
-                openings.push_back({i, j});
-    shuffle(openings.begin(), openings.end(), rng);
-
-    int shifted = 0;
-    for (int k = 0; k < (int)openings.size() && shifted < MAZE_SHIFTS; k++) {
-        int r = openings[k].first;
-        int c = openings[k].second;
-        if (maze[r][c] != SPACE) continue;
-
-        maze[r][c] = WALL;
-        vector<vector<bool>> reach = reachableFrom(core.first, core.second);
-        if (allReached(reach)) { // it only closed a loop, the maze is still whole
-            shifted++;
-            continue;
-        }
-
-        // The maze is now split into the part that reaches the core and the part that
-        // doesn't. Any plain wall with one side in each part can join them again.
-        vector<pair<int, int>> bridges;
-        for (int i = 0; i < n; i++) {
-            for (int j = 0; j < m; j++) {
-                if (!isConnector(i, j) || maze[i][j] != WALL || (i == r && j == c)) continue;
-                auto [a, b] = connectorSides(i, j);
-                if (!isPassable(a.first, a.second) || !isPassable(b.first, b.second)) continue;
-                if (reach[a.first][a.second] != reach[b.first][b.second])
-                    bridges.push_back({i, j});
-            }
-        }
-
-        if (bridges.empty()) { // nothing else can reconnect it: undo
-            maze[r][c] = SPACE;
-            continue;
-        }
-        // Randomly selects a bridge
-        auto [br, bc] = bridges[uniform_int_distribution<int>(0, (int)bridges.size() - 1)(rng)];
-        maze[br][bc] = SPACE;
-
-        // Safety check: if the maze is somehow still split, undo both changes
-        if (!allReached(reachableFrom(core.first, core.second))) {
-            maze[br][bc] = WALL;
-            maze[r][c] = SPACE;
-            continue;
-        }
-        shifted++;
-    }
-}
-
-void Game::spawnEnemy(){
-    static mt19937 rng(random_device{}());
-    uniform_int_distribution<int> pick(0, LEVEL_SPAWN_POINT[level]);  // inclusive: 0, 1, 2 or 3
-    int idx = pick(rng);
-    int r = spawns[idx].first;
-    int c = spawns[idx].second;
-    this->enemies.push_back(Enemy(LEVEL_HEALTH[level], r, c, LEVEL_SPEED[level]));
-}
-
-// Helper function: Manhattan distance heuristic function
-int h(int r, int c, const int gr, const int gc){
-    return abs(r - gr) + abs(c - gc);
-}
-
-// f = g + h, g = steps from the start.
-struct Node {
-    int f, g, r, c;
-    // Overload < operator to sort Node with smaller f
-    // on equal f, choose larger g (closer to goal)
-    bool operator<(const Node& other) const {
-        if (f != other.f) return f > other.f;
-        return g < other.g;
-    }
-};
-
-// A* search from the enemy's position to the core centre.
-// Returns the whole path as a list of step directions, in order from the enemy to the core:
-// 1: UP, 2: DOWN, 3: LEFT, 4: RIGHT.
-// Returns an empty path if the enemy is already on the core centre or no path exists.
-vector<int> Game::enemyFindPath(const Enemy& enemy) const{
-    int sr = enemy.getPos().first;
-    int sc = enemy.getPos().second;
-    const int gr = core.first, gc = core.second;
-    if (sr == gr && sc == gc) return {};
-
-    // 1 UP, 2 DOWN, 3 LEFT, 4 RIGHT
-
-    vector<vector<int>> g(n, vector<int>(m, INT_MAX));
-    vector<vector<int>> parentDir(n, vector<int>(m, 0)); // direction used to enter the cell
-    vector<vector<bool>> visited(n, vector<bool>(m, false));
-
-    priority_queue<Node> open;
-
-    g[sr][sc] = 0;
-    open.push({h(sr, sc, gr, gc), 0, sr, sc});
-
-    while (!open.empty()) {
-        auto [f, cost, r, c] = open.top();
-        open.pop();
-        if (visited[r][c]) continue; // stale entry
-        visited[r][c] = true;
-
-        if (r == gr && c == gc) {
-            // Walk back from the goal to the start, collecting every step, then flip it
-            vector<int> path;
-            while (r != sr || c != sc) {
-                int dir = parentDir[r][c];
-                path.push_back(dir);
-                r -= dr[dir];
-                c -= dc[dir];
-            }
-            reverse(path.begin(), path.end());
-            return path;
-        }
-
-        for (int d = 1; d <= 4; d++) {
-            int nr = r + dr[d], nc = c + dc[d];
-            if (nr < 0 || nr >= n || nc < 0 || nc >= m) continue;
-            if (maze[nr][nc] == WALL || maze[nr][nc] == TURRET || maze[nr][nc] == CHAIN || visited[nr][nc]) continue;
-            int ng = cost + 1;
-            if (ng < g[nr][nc]) {
-                g[nr][nc] = ng;
-                parentDir[nr][nc] = d;
-                open.push({ng + h(nr, nc, gr, gc), ng, nr, nc});
-            }
-        }
-    }
-    return {}; // unreachable
-}
-
-
-// Turrets can only be built on wall blocks
-bool Game::placeTurret(int r, int c){
-    if (money < TURRET_COST) return false;
-    if (r < 0 || r >= n || c < 0 || c >= m) return false;
-    if (maze[r][c] != WALL) return false;
-    maze[r][c] = TURRET;
-    items.push_back(make_shared<Turret>(itemType[0], r, c, TURRET_RANGE, TURRET_DAMAGE)); // Polymorphism
-    money -= TURRET_COST;
-    return true;
-}
-
-// Chains, like turrets, can only be built on wall blocks
-bool Game::placeChain(int r, int c){
-    if (money < CHAIN_COST) return false;
-    if (r < 0 || r >= n || c < 0 || c >= m) return false;
-    if (maze[r][c] != WALL) return false;
-    maze[r][c] = CHAIN;
-    items.push_back(make_shared<Chain>(itemType[1], r, c, CHAIN_RANGE, CHAIN_SLOW)); // Polymorphism
-    money -= CHAIN_COST;
-    return true;
-}
-
-// Turret attack animation: the game runs on its own thread, so it can't draw directly.
-// Record the shot here; render() draws it (via renderAttackEffect) for a few ticks.
-void Game::animateAttack(const Item& item, const Enemy& target){
-    attacks.push_back({item.getPos(), target.getPos(), 0});
-}
-
-// Advance every shot by one tick and drop the ones that have faded out
-void Game::ageAttacks(){
-    int kept = 0;
-    for (int i = 0; i < (int)attacks.size(); i++){
-        attacks[i].age++;
-        if (attacks[i].age < ATTACK_EFFECT_TICKS) attacks[kept++] = attacks[i];
-    }
-    attacks.resize(kept);
-}
-
-// Chain slow animation: like animateAttack, only record it; render() draws it.
-// A chain slowing several enemies in one tick only needs one pulse.
-void Game::animateSlow(const Item& item){
-    for (int i = 0; i < (int)slows.size(); i++){
-        if (slows[i].from == item.getPos()){
-            slows[i].age = 0;
-            return;
-        }
-    }
-    slows.push_back({item.getPos(), 0});
-}
-
-// Advance every chain pulse by one tick and drop the ones that have faded out
-void Game::ageSlows(){
-    int kept = 0;
-    for (int i = 0; i < (int)slows.size(); i++){
-        slows[i].age++;
-        if (slows[i].age < SLOW_EFFECT_TICKS) slows[kept++] = slows[i];
-    }
-    slows.resize(kept);
-}
-
-// Maze shift animation: compare the maze from before shiftMaze() with the maze now and
-// record every passage that was walled up or knocked down; render() draws them.
-// Comparing the two mazes means passages that shiftMaze() closed and then undid are skipped.
-void Game::animateShift(const vector<vector<int>>& before){
-    for (int i = 0; i < n; i++){
-        for (int j = 0; j < m; j++){
-            if (before[i][j] == maze[i][j]) continue;
-            if (before[i][j] == WALL && maze[i][j] == SPACE) shifts.push_back({{i, j}, true, 0});
-            else if (before[i][j] == SPACE && maze[i][j] == WALL) shifts.push_back({{i, j}, false, 0});
-        }
-    }
-}
-
-// Advance every shift effect by one tick and drop the ones that have faded out
-void Game::ageShifts(){
-    int kept = 0;
-    for (int i = 0; i < (int)shifts.size(); i++){
-        shifts[i].age++;
-        if (shifts[i].age < SHIFT_EFFECT_TICKS) shifts[kept++] = shifts[i];
-    }
-    shifts.resize(kept);
-}
-
-bool Game::nextLevel(){
-    if (level < 2){
-        level++;
-        spawnedEnemyCnt = 0;
-        return true;
-    } 
-    return false;
-}
-
-// An enemy that steps into the core room damages the core and is removed,
-// so it doesn't sit on the core forever and block the level from ending.
-void Game::enemiesReachCore(){
-    for (int i = 0; i < (int)enemies.size(); ){
-        int r = enemies[i].getPos().first;
-        int c = enemies[i].getPos().second;
-        if (maze[r][c] == CORE){
-            coreHealth--;
-            enemies.erase(enemies.begin() + i);
-        } else {
-            i++;
-        }
-    }
-    if (coreHealth <= 0){
-        coreHealth = 0;
-        gameOver = true;
-    }
-}
-
-// GAME_
-// One game tick: wait a bit, spawn an enemy every few ticks,
-// then move every enemy one step towards the core.
-void Game::loop(){
-    this_thread::sleep_for(chrono::milliseconds(100));
-    if (gameOver || won) return; // the game is frozen once it is lost or won
-    ageAttacks();
-    ageSlows();
-    ageShifts();
-    // Enemy spawn rate
-    if (tick % ENEMY_SPAWN_RATE == 0 && spawnedEnemyCnt < LEVEL_ENEMIES_COUNT[level]){
-        spawnEnemy();
-        spawnedEnemyCnt++;
-    }
-
-    for (int i = 0; i < (int)enemies.size(); i++){
-        enemies[i].clearSlow(); // Reset slowness, chains re-apply it below while in range
-    }
-    
-    for (int i = 0; i < (int)items.size(); i++){
-        for (int j = 0; j < (int)enemies.size(); j++){
-            if (items[i]->getName() == "Turret" && items[i]->attack(enemies[j])){
-                // Attack animation
-                animateAttack(*items[i], enemies[j]);
-            }
-            if (items[i]->getName() == "Chain" && items[i]->attack(enemies[j])){ // Apply slowness
-                // Slowness animation
-                animateSlow(*items[i]);
-            }
-        }
-        for (int j = 0; j < (int)enemies.size(); ){
-            if (!enemies[j].alive()){
-                money += enemies[j].getReward();
-                enemies.erase(enemies.begin() + j);
-            } else {
-                j++;
-            }
-        }
-    }
-
-    // Wave cleared: go to the next level, or win if this was the last one
-    if (spawnedEnemyCnt >= LEVEL_ENEMIES_COUNT[level] && enemies.empty()){
-        if (!nextLevel()) {
-            won = true;
-            return;
-        }
-    }
-
-    for (int i = 0; i < (int)enemies.size(); i++){
-        if (tick % enemies[i].getSpeed() == 0){
-            vector<int> path = enemyFindPath(enemies[i]);
-            if (!path.empty()) enemies[i].move(dr[path[0]], dc[path[0]]);
-        }
-    }
-    enemiesReachCore();
-    if (tick % 200 == 0 && tick != 0){
-        vector<vector<int>> before = maze;
-        shiftMaze();
-        // Shift Animation
-        animateShift(before);
-    }
-    tick = (tick + 1) % TICK_CYCLE;
-}
-
-
 
 // Draw the turret attack animation on one cell: the firing turret gets a muzzle flash,
 // the enemy that was hit gets a red flash. Both fade out as the shot ages (-1 = no effect).
@@ -821,6 +98,26 @@ void renderShiftEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& 
     if (shiftAge < 2) isBold = true;
 }
 
+// Draw the Origin Shift on one cell while a maze shift is playing:
+// the origin itself is a pulsing magenta marker.
+// Like the other effects, it changes the glyph and colours before they are applied.
+void renderOriginEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
+                        const Game& game, int i, int j) {
+    using namespace ftxui;
+    if (!game.isShifting()) return;
+    const bool hasEnemy = glyph.rfind("●", 0) == 0;
+
+    if (game.getOrigin() == make_pair(i, j)) {
+        static const Color pulseBg[2] = { Color::RGB(230, 70, 230), Color::RGB(140, 40, 170) };
+        if (!hasEnemy) {
+            glyph = "◉ ";
+            fg = Color::RGB(255, 255, 255);
+        }
+        bg = pulseBg[game.getTick() % 2];
+        isBold = true;
+    }
+}
+
 // Draw an enemy's planned path on one cell (pathStep -1 = not on any path).
 // Only plain empty floor gets a dot, so enemies, walls and effects stay readable.
 // Every other step is lit and the lit steps swap every tick, so the line is dotted
@@ -842,7 +139,40 @@ struct BuildPreview {
     int kind = Game::SPACE;         // Game::TURRET, Game::CHAIN, or Game::SPACE when not placing
     pair<int, int> cell = {-1, -1}; // hovered maze cell, {-1, -1} when the mouse is off the maze
     bool affordable = true;         // false when the player hasn't got enough money for the item
+    bool breaking = false;          // true in break mode: the hovered item is marked for removal
+    pair<int, int> upgrading = {-1, -1}; // turret whose upgrade dialog is open, {-1, -1} if none
 };
+
+// Mark the turret whose upgrade dialog is open with a blinking gold background,
+// keeping its glyph. Like the other effects, it changes the colours before they are applied.
+void renderUpgradeSelection(ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
+                            int i, int j, const BuildPreview& preview, int tick) {
+    using namespace ftxui;
+    if (preview.upgrading != make_pair(i, j)) return;
+    fg = Color::RGB(40, 25, 0);
+    bg = tick % 4 < 2 ? Color::RGB(255, 210, 60) : Color::RGB(200, 150, 30);
+    isBold = true;
+}
+
+// Draw the break-mode marker on the hovered cell: a turret or chain keeps its glyph
+// on a red background (it is what will be removed); any other cell gets a red cross.
+// Like the other effects, it changes the colours before they are applied.
+void renderBreakPreview(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
+                        const vector<vector<int>>& maze, int i, int j, const BuildPreview& preview) {
+    using namespace ftxui;
+    if (!preview.breaking || preview.cell != make_pair(i, j)) return;
+    const int cell = maze[i][j];
+    if (cell == Game::TURRET || cell == Game::CHAIN) {
+        glyph = cell == Game::TURRET ? "▲ " : "∞ ";
+        fg = Color::RGB(255, 230, 230);
+        bg = Color::RGB(170, 30, 40);
+    } else {
+        glyph = "✕ ";
+        fg = Color::RGB(255, 90, 90);
+        bg = Color::RGB(70, 15, 20);
+    }
+    isBold = true;
+}
 
 // Range of the item a blueprint would build (Manhattan distance)
 int previewRange(int kind) {
@@ -884,6 +214,112 @@ void renderBlueprint(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& is
         abs(i - pr) + abs(j - pc) <= previewRange(preview.kind)) {
         bg = Color::RGB(22, 36, 70);
     }
+}
+
+// What the builder looks like on one cell, gathered by render() from game.getPlayer()
+struct PlayerCellInfo {
+    int flightStep = -1;     // step along the planned flight still ahead, -1 = not on it
+    int trailAge = -1;       // 0 = just left this cell, -1 = not on the trail
+    int siteKind = -1;       // Game::TURRET / Game::CHAIN if a build is queued here, else -1
+    bool currentSite = false;// the site the player is working on right now
+    bool isPlayer = false;   // the player is on this cell
+};
+
+// Walls and the items built on them: a cell the player can only fly over
+bool isWallLike(int cell) {
+    return cell == Game::WALL || cell == Game::TURRET || cell == Game::CHAIN;
+}
+
+// Draw the builder on one cell. Called last, so the player is always on top.
+// - flight line: marching yellow dots on floor; over walls the wall glyph is kept but
+//   recoloured yellow, so the line stays visible while the maze stays readable
+// - trail: a purple tint behind the player that fades out
+// - build sites: a blueprint ghost of the item; the current target blinks
+// - player: a bold star, with a darker "shadow" background while flying over a wall,
+//   and a spinner while it is building
+void renderPlayerEffect(string& glyph, ftxui::Color& fg, ftxui::Color& bg, bool& isBold,
+                        int cell, const PlayerCellInfo& info, int buildProgress, int tick) {
+    using namespace ftxui;
+    const bool hasEnemy = glyph.rfind("●", 0) == 0;
+
+    if (info.trailAge >= 0 && info.trailAge < PLAYER_TRAIL) {
+        static const Color trailBg[PLAYER_TRAIL] = {
+            Color::RGB(90, 50, 130), Color::RGB(65, 38, 95), Color::RGB(42, 28, 62), Color::RGB(28, 22, 40),
+        };
+        bg = trailBg[info.trailAge];
+    }
+
+    if (info.flightStep >= 0 && !hasEnemy) {
+        const bool lit = (info.flightStep + tick) % 3 == 0; // dots march towards the site
+        const Color lineFg = lit ? Color::RGB(255, 230, 90) : Color::RGB(170, 140, 40);
+        if (glyph == "  " || glyph == "· ") glyph = "• ";
+        fg = lineFg;
+        if (lit) isBold = true;
+    }
+
+    if (info.siteKind >= 0 && cell == Game::WALL) {
+        glyph = info.siteKind == Game::TURRET ? "▲ " : "∞ ";
+        fg = info.siteKind == Game::TURRET ? Color::RGB(255, 190, 120) : Color::RGB(180, 240, 255);
+        bg = (info.currentSite && tick % 2 == 0) ? Color::RGB(50, 90, 180) : Color::RGB(30, 60, 130);
+        isBold = info.currentSite;
+    }
+
+    if (info.isPlayer) {
+        static const string spinner[4] = {"◐ ", "◓ ", "◑ ", "◒ "};
+        glyph = info.currentSite ? spinner[buildProgress % 4] : "✦ ";
+        fg = Color::RGB(255, 255, 255);
+        bg = isWallLike(cell) ? Color::RGB(80, 30, 110) : Color::RGB(150, 60, 200);
+        isBold = true;
+    }
+}
+
+// Per-cell builder info for the whole maze
+vector<vector<PlayerCellInfo>> playerCells(const Player& player, int rowsN, int colsN) {
+    vector<vector<PlayerCellInfo>> info(rowsN, vector<PlayerCellInfo>(colsN));
+    const auto& flight = player.getFlight();
+    for (int k = player.getFlightIdx(); k < (int)flight.size(); k++)
+        info[flight[k].first][flight[k].second].flightStep = k - player.getFlightIdx();
+    const auto& trail = player.getTrail();
+    for (int k = (int)trail.size() - 1; k >= 0; k--) // newest last, so it wins
+        info[trail[k].first][trail[k].second].trailAge = k;
+    const auto& jobs = player.getJobs();
+    for (int k = 0; k < (int)jobs.size(); k++)
+        info[jobs[k].cell.first][jobs[k].cell.second].siteKind = jobs[k].kind;
+    if (!jobs.empty()) info[jobs.front().cell.first][jobs.front().cell.second].currentSite = true;
+    info[player.getPos().first][player.getPos().second].isPlayer = true;
+    return info;
+}
+
+// Infinity mode only: the current level against the saved record, for the side panel
+ftxui::Element infinityScore(const Game& game, int highScore) {
+    using namespace ftxui;
+    if (!game.isInfinite()) return text("");
+    const int level = game.getLevel() + 1;
+    const Color magenta = Color::RGB(230, 90, 230);
+    Element best = level > highScore
+        ? text("NEW BEST!") | bold | color(Color::RGB(90, 255, 120))
+        : text("best: level " + to_string(highScore)) | dim;
+    return vbox({
+        separator(),
+        hbox({text("∞ Level: ") | color(magenta), text(to_string(level)) | bold}) | center,
+        best | center,
+    });
+}
+
+// One line describing what the builder is doing, for the side panel
+ftxui::Element playerStatus(const Player& player) {
+    using namespace ftxui;
+    const Color purple = Color::RGB(200, 130, 255);
+    const auto& jobs = player.getJobs();
+    string what;
+    if (jobs.empty()) what = "idle";
+    else if (player.isFlying())
+        what = "flying -> (" + to_string(jobs.front().cell.first) + "," + to_string(jobs.front().cell.second) + ")";
+    else what = "building " + to_string(player.getBuildProgress()) + "/" + to_string(BUILD_TICKS);
+    return vbox({
+        hbox({text("✦ Builder: ") | color(purple), text(what) | bold}) | center,
+        text("queue: " + to_string(jobs.size())) | dim | center,
+    });
 }
 
 // Draw the maze with the enemies on top of it
@@ -947,6 +383,9 @@ ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview&
             shiftOpened[s.cell.first][s.cell.second] = s.opened;
         }
     }
+
+    const vector<vector<PlayerCellInfo>> playerInfo = playerCells(game.getPlayer(), rowsN, colsN);
+    const int buildProgress = game.getPlayer().getBuildProgress();
 
     auto isWall = [&](int r, int c) {
         // Turrets sit on walls, so treat them as walls when joining the wall lines
@@ -1018,18 +457,26 @@ ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview&
                     bg = spawnBg;
                     isBold = true;
                     break;
-                case Game::TURRET:
-                    glyph = "▲ ";
+                case Game::TURRET: {
+                    // Upgraded turrets get their own glyph: ⌖ sniper scope, ≡ LMG barrels
+                    const Item* item = game.itemAt(i, j);
+                    const string name = item ? item->getName() : itemType[0];
+                    glyph = name == itemType[2] ? "⌖ " : name == itemType[3] ? "≡ " : "▲ ";
                     fg = turretFg;
                     bg = turretBg;
                     isBold = true;
                     break;
-                case Game::CHAIN:
-                    glyph = "∞ ";
-                    fg = chainFg;
+                }
+                case Game::CHAIN: {
+                    // An Electric Fence crackles: its bolt glyph flickers every other tick
+                    const Item* item = game.itemAt(i, j);
+                    const bool fence = item && item->getName() == itemType[4];
+                    glyph = fence ? (game.getTick() % 2 == 0 ? "ϟ " : "ϟ·") : "∞ ";
+                    fg = fence ? Color::RGB(255, 240, 120) : chainFg;
                     bg = chainBg;
                     isBold = true;
                     break;
+                }
                 default:
                     break;
                 }
@@ -1040,9 +487,13 @@ ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview&
             // Shift first, so combat effects stay visible on top of it.
             // Slow next, so a turret hit still flashes red on a slowed enemy
             renderShiftEffect(glyph, fg, bg, isBold, shiftAge[i][j], shiftOpened[i][j]);
+            renderOriginEffect(glyph, fg, bg, isBold, game, i, j);
             renderSlowEffect(fg, bg, chainAge[i][j], slowedHere[i][j], game.getTick());
             renderAttackEffect(fg, bg, muzzleAge[i][j], hitAge[i][j]);
             renderBlueprint(glyph, fg, bg, isBold, maze, i, j, preview);
+            renderBreakPreview(glyph, fg, bg, isBold, maze, i, j, preview);
+            renderUpgradeSelection(fg, bg, isBold, i, j, preview, game.getTick());
+            renderPlayerEffect(glyph, fg, bg, isBold, cell, playerInfo[i][j], buildProgress, game.getTick());
             Element e = text(glyph) | color(fg) | bgcolor(bg);
             if (isBold) e = e | bold;
             cells.push_back(e);
@@ -1052,7 +503,7 @@ ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview&
 
     // Title bar doubles as a status line (it sits in the border, so it takes no extra rows)
     auto title = hbox({
-        text(" MAZE ") | bold | color(Color::White),
+        text(game.isInfinite() ? " MAZE ∞ " : " MAZE ") | bold | color(Color::White),
         text("│ level: ") | color(Color::GrayLight),
         text(to_string(game.getLevel() + 1)) | bold | color(Color::White),
         text(" │ core: ") | color(Color::GrayLight),
@@ -1061,6 +512,7 @@ ftxui::Element render(const Game& game, ftxui::Box& mazeBox, const BuildPreview&
         text(to_string(game.getEnemies().size())) | bold | color(enemyFg),
         text(" │ money: ") | color(Color::GrayLight),
         text("$" + to_string(game.getMoney())) | bold | color(coreFg),
+        game.isShifting() ? text(" │ ◉ MAZE SHIFTING") | bold | color(Color::RGB(230, 90, 230)) : text(""),
         text(" ") ,
     });
     return window(title, vbox(std::move(rows)) | reflect(mazeBox)) | color(wallFg);
@@ -1074,13 +526,33 @@ bool mouseToCell(const ftxui::Box& mazeBox, const ftxui::Mouse& mouse, int rowsN
     return r >= 0 && r < rowsN && c >= 0 && c < colsN;
 }
 
-// Button click: toggle one placing mode, and switch the other one off
+// Button click: toggle one mode (turret / chain / break), and switch the other two off
 struct TogglePlacing {
     bool& mode;
-    bool& other;
+    bool& otherA;
+    bool& otherB;
     void operator()() const {
         mode = !mode;
-        if (mode) other = false;
+        if (mode) {
+            otherA = false;
+            otherB = false;
+        }
+    }
+};
+
+// Look of the break button: shows the refund rate, and is highlighted red while breaking
+struct BreakButtonLook {
+    const bool& breaking;
+    ftxui::Element operator()(const ftxui::EntryState& s) const {
+        using namespace ftxui;
+        auto box = vbox({
+            text(" ✕ BREAK ") | bold | center,
+            text(" refund " + to_string(BREAK_REFUND_PERCENT) + "% ") | center,
+            text(breaking ? " click items " : " break item ") | center,
+        }) | border;
+        if (breaking) box = box | color(Color::RGB(255, 120, 120)) | bgcolor(Color::RGB(70, 15, 20));
+        if (s.focused) box = box | inverted;
+        return box;
     }
 };
 
@@ -1111,41 +583,340 @@ struct ItemButtonLook {
     }
 };
 
-int main() {
+// One upgrade request from the UI thread, applied by the game thread
+struct UpgradeOrder {
+    pair<int, int> cell;
+    int upgrade; // Game::UPGRADE_SNIPER, UPGRADE_LMG or UPGRADE_FENCE
+};
+
+// Look of an upgrade choice in the upgrade dialog: name, stats and price,
+// greyed out with a red price when the player can't afford it
+struct UpgradeButtonLook {
+    string label;           // e.g. " ⌖ SNIPER "
+    vector<string> stats;   // one line each
+    const int& money;       // the player's money, refreshed by the UI on every frame
+    int cost;
+    ftxui::Color fg;
+    ftxui::Color bg;
+    ftxui::Element operator()(const ftxui::EntryState& s) const {
+        using namespace ftxui;
+        const bool affordable = money >= cost;
+        Elements lines;
+        lines.push_back(text(label) | bold | center);
+        lines.push_back(separator());
+        for (const string& line : stats) lines.push_back(text(" " + line + " "));
+        lines.push_back(separator());
+        if (affordable) lines.push_back(text(" $" + to_string(cost) + " ") | bold | color(Color::RGB(255, 210, 60)) | center);
+        else lines.push_back(text(" need $" + to_string(cost) + " ") | color(Color::RGB(255, 90, 90)) | center);
+        auto box = vbox(std::move(lines)) | border;
+        if (!affordable) box = box | dim;
+        else box = box | color(fg) | bgcolor(bg);
+        if (s.focused || s.active) box = box | inverted;
+        return box;
+    }
+};
+
+// Look of the dialog's cancel button
+struct CancelButtonLook {
+    ftxui::Element operator()(const ftxui::EntryState& s) const {
+        using namespace ftxui;
+        auto box = text(" Cancel ") | center | border;
+        if (s.focused || s.active) box = box | inverted;
+        return box;
+    }
+};
+
+// Upgrade button click: queue the upgrade for the game thread and close the dialog.
+// The game thread re-checks money and the turret, so a stale click can't overspend.
+struct RequestUpgrade {
+    int upgrade;
+    const pair<int, int>& cell;
+    const int& money;
+    int cost;
+    vector<UpgradeOrder>& pending;
+    mutex& pendingMutex;
+    bool& show;
+    void operator()() const {
+        if (money < cost) return; // keep the dialog open, the price is shown in red
+        {
+            lock_guard<mutex> lock(pendingMutex);
+            pending.push_back({cell, upgrade});
+        }
+        show = false;
+    }
+};
+
+// Cancel button click: close the dialog without upgrading
+struct CloseDialog {
+    bool& show;
+    void operator()() const { show = false; }
+};
+
+// The upgrade dialog's frame: title, the upgrade choices for the clicked item
+// (Sniper / LMG for a turret, Electric Fence for a chain), cancel, and a hint line
+struct UpgradeDialogLook {
+    ftxui::Component sniperButton;
+    ftxui::Component lmgButton;
+    ftxui::Component fenceButton;
+    ftxui::Component cancelButton;
+    const pair<int, int>& cell;
+    const bool& forTurret; // true: the dialog is for a turret, false: for a chain
+    ftxui::Box& dialogBox; // filled in on every frame, so clicks outside can close the dialog
+    ftxui::Element operator()() const {
+        using namespace ftxui;
+        const Color gold = Color::RGB(255, 210, 60);
+        Element choices = forTurret ? hbox({sniperButton->Render(), text(" "), lmgButton->Render()})
+                                    : fenceButton->Render();
+        return vbox({
+            text(forTurret ? " UPGRADE TURRET " : " UPGRADE CHAIN ") | bold | color(gold) | center,
+            text("at (" + to_string(cell.first) + ", " + to_string(cell.second) + ") - choose one, it can't be undone") | dim | center,
+            separator(),
+            choices | center,
+            cancelButton->Render() | center,
+            text("esc / right click / click outside: cancel") | dim | center,
+        }) | borderDouble | color(Color::RGB(255, 230, 150)) | bgcolor(Color::RGB(25, 22, 35)) | reflect(dialogBox);
+    }
+};
+
+// Keys and clicks for the open upgrade dialog: Esc, right click,
+// or a left click outside the dialog close it. Everything else goes to its buttons.
+struct UpgradeDialogEvents {
+    bool& show;
+    const ftxui::Box& dialogBox;
+    bool operator()(ftxui::Event e) const {
+        using namespace ftxui;
+        if (e == Event::Escape) {
+            show = false;
+            return true;
+        }
+        if (e.is_mouse() && e.mouse().motion == Mouse::Pressed) {
+            const bool outside = !dialogBox.Contain(e.mouse().x, e.mouse().y);
+            if (e.mouse().button == Mouse::Right || (e.mouse().button == Mouse::Left && outside)) {
+                show = false;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// HIGHSCORE_
+// The best infinity-mode score (highest level reached) is kept in a text file
+// in the working directory, holding a single number.
+const string HIGHSCORE_FILE = "infinity_highscore.txt";
+
+// Read the saved high score. A missing or unreadable file counts as 0 (no score yet).
+int loadHighScore() {
+    ifstream in(HIGHSCORE_FILE);
+    int best = 0;
+    if (!(in >> best) || best < 0) return 0;
+    return best;
+}
+
+// Overwrite the file with a new high score. Returns false if it couldn't be written.
+bool saveHighScore(int score) {
+    ofstream out(HIGHSCORE_FILE, ios::trunc);
+    if (!out) return false;
+    out << score << '\n';
+    return (bool)out;
+}
+
+// MENU_
+enum MenuChoice { MENU_NONE = -1, MENU_STORY = 0, MENU_INFINITY = 1, MENU_QUIT = 2 };
+
+// Menu button click: remember the choice and close the menu
+struct ChooseMenu {
+    int& choice;
+    int value;
+    ftxui::ScreenInteractive& screen;
+    void operator()() const {
+        choice = value;
+        screen.Exit();
+    }
+};
+
+// Look of a menu button: a wide box with a title and a one-line description,
+// lit up in its own colour while it is focused (keyboard) or hovered (mouse)
+struct MenuButtonLook {
+    string title;
+    string description;
+    ftxui::Color fg;
+    ftxui::Color bg;
+    ftxui::Element operator()(const ftxui::EntryState& s) const {
+        using namespace ftxui;
+        const bool lit = s.focused || s.active;
+        auto box = vbox({
+            text((lit ? "▶ " : "  ") + title + (lit ? " ◀" : "  ")) | bold | center,
+            text(description) | center | (lit ? nothing : dim),
+        }) | size(WIDTH, EQUAL, 46) | border;
+        if (lit) box = box | color(fg) | bgcolor(bg);
+        else box = box | color(Color::GrayLight);
+        return box;
+    }
+};
+
+// The menu screen: title, the three buttons and a key hint
+struct MenuLook {
+    ftxui::Component buttons;
+    ftxui::Element operator()() const {
+        using namespace ftxui;
+        const Color wallFg = Color::RGB(90, 140, 255);
+        const Color gold = Color::RGB(255, 210, 60);
+        auto title = vbox({
+            text("┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓") | color(wallFg),
+            hbox({text("┃") | color(wallFg), text("    ◆  S H I F T I N G   M A Z E  ◆    ") | bold | color(gold),
+                  text("┃") | color(wallFg)}),
+            text("┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛") | color(wallFg),
+        });
+        return vbox({
+            title | center,
+            text("defend the core while the maze rewires itself") | dim | center,
+            text(""),
+            buttons->Render() | center,
+            text(""),
+            text("↑/↓ or mouse: choose   enter / click: start   q: quit") | dim | center,
+        }) | center | bgcolor(Color::RGB(18, 18, 28));
+    }
+};
+
+// q / Esc on the menu quits the game
+struct MenuEvents {
+    int& choice;
+    ftxui::ScreenInteractive& screen;
+    bool operator()(ftxui::Event e) const {
+        using namespace ftxui;
+        if (e == Event::Character('q') || e == Event::Escape) {
+            choice = MENU_QUIT;
+            screen.Exit();
+            return true;
+        }
+        return false;
+    }
+};
+
+// Show the menu until the player picks something. Returns a MenuChoice.
+int runMenu(ftxui::ScreenInteractive& screen, int highScore) {
+    using namespace ftxui;
+    int choice = MENU_NONE;
+    const string bestText = highScore > 0 ? "best: level " + to_string(highScore) : "no record yet";
+
+    ButtonOption storyOpt;
+    storyOpt.transform = MenuButtonLook{"STORY MODE", "3 levels - clear them all to win",
+                                        Color::RGB(255, 210, 60), Color::RGB(70, 55, 0)};
+    ButtonOption infinityOpt;
+    infinityOpt.transform = MenuButtonLook{"∞ INFINITY MODE", "endless levels - " + bestText,
+                                           Color::RGB(230, 90, 230), Color::RGB(60, 20, 70)};
+    ButtonOption quitOpt;
+    quitOpt.transform = MenuButtonLook{"QUIT", "leave the game",
+                                       Color::RGB(255, 90, 90), Color::RGB(70, 15, 20)};
+
+    auto buttons = Container::Vertical({
+        Button("Story", ChooseMenu{choice, MENU_STORY, screen}, storyOpt),
+        Button("Infinity", ChooseMenu{choice, MENU_INFINITY, screen}, infinityOpt),
+        Button("Quit", ChooseMenu{choice, MENU_QUIT, screen}, quitOpt),
+    });
+    auto menu = CatchEvent(Renderer(buttons, MenuLook{buttons}), MenuEvents{choice, screen});
+    screen.Loop(menu);
+    return choice == MENU_NONE ? MENU_QUIT : choice;
+}
+
+// Play one game (story or infinity) until the player presses q / Esc.
+// Returns the score: the level reached (1-based).
+// highScore is the saved infinity record, shown in the side panel.
+int runGame(ftxui::ScreenInteractive& screen, bool infinite, int highScore) {
     using namespace ftxui;
 
-    Game game(21, 41, 30);
+    Game game(21, 41, 30, infinite);
     game.generateMaze();
 
     // The UI draws a snapshot of the game, so it never waits on a game tick
     mutex snapshotMutex;
     shared_ptr<const Game> snapshot = make_shared<Game>(game);
 
-    // Fullscreen interactive screen: redraws at the right size whenever the terminal is resized
-    auto screen = ScreenInteractive::Fullscreen();
-
     // Turret placement: the UI thread only queues requests; the game thread applies them,
     // so the game state is only ever changed by one thread.
     bool placingTurret = false;            // UI thread only
     bool placingChain = false;             // UI thread only
-    vector<pair<int, int>> pendingTurrets; // guarded by snapshotMutex
-    vector<pair<int, int>> pendingChains;  // guarded by snapshotMutex
+    bool placingBreak = false;             // UI thread only: break mode
+    vector<BuildJob> pendingOrders;        // guarded by snapshotMutex
+    vector<pair<int, int>> pendingBreaks;  // guarded by snapshotMutex: cells to break
     Box mazeBox;                           // filled in by render() on every frame
     pair<int, int> hoverCell = {-1, -1};   // UI thread only: maze cell under the mouse
 
     int shownMoney = game.getMoney();      // UI thread only: money in the snapshot being drawn
 
+    // Upgrade dialog: clicking a plain turret / chain opens it, the game thread applies the choice
+    bool showUpgrade = false;              // UI thread only: dialog open
+    pair<int, int> upgradeCell = {-1, -1}; // UI thread only: item the dialog is for
+    bool upgradingTurret = false;          // UI thread only: the dialog shows turret upgrades
+    bool upgradingChain = false;           // UI thread only: the dialog shows chain upgrades
+    vector<UpgradeOrder> pendingUpgrades;  // guarded by snapshotMutex
+    Box dialogBox;                         // filled in by the dialog on every frame
+
+    const int sniperCost = game.upgradeCostOf(Game::UPGRADE_SNIPER);
+    const int lmgCost = game.upgradeCostOf(Game::UPGRADE_LMG);
+
+    ButtonOption sniperOpt;
+    sniperOpt.transform = UpgradeButtonLook{
+        " ⌖ SNIPER ",
+        {"range  " + to_string(SNIPER_RANGE), "damage " + to_string(SNIPER_DAMAGE),
+         "reload " + to_string(SNIPER_COOLDOWN) + " ticks", "hits the toughest", "enemy in range"},
+        shownMoney, sniperCost, Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
+    auto sniperButton = Button("Sniper",
+        RequestUpgrade{Game::UPGRADE_SNIPER, upgradeCell, shownMoney, sniperCost, pendingUpgrades, snapshotMutex, showUpgrade},
+        sniperOpt);
+
+    ButtonOption lmgOpt;
+    lmgOpt.transform = UpgradeButtonLook{
+        " ≡ LMG ",
+        {"range  " + to_string(LMG_RANGE), "damage " + to_string(LMG_DAMAGE) + " x " + to_string(LMG_BULLETS),
+         "reload " + to_string(LMG_COOLDOWN) + " tick", "sprays the closest", "enemies in range"},
+        shownMoney, lmgCost, Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
+    auto lmgButton = Button("LMG",
+        RequestUpgrade{Game::UPGRADE_LMG, upgradeCell, shownMoney, lmgCost, pendingUpgrades, snapshotMutex, showUpgrade},
+        lmgOpt);
+
+    const int fenceCost = game.upgradeCostOf(Game::UPGRADE_FENCE);
+    ButtonOption fenceOpt;
+    fenceOpt.transform = UpgradeButtonLook{
+        " ϟ ELECTRIC FENCE ",
+        {"range  " + to_string(FENCE_RANGE), "slow   " + to_string(FENCE_SLOW) + " (chain: " + to_string(CHAIN_SLOW) + ")",
+         "shock  " + to_string(FENCE_DAMAGE) + " every tick", "slows and shocks", "every enemy in range"},
+        shownMoney, fenceCost, Color::RGB(255, 240, 120), Color::RGB(10, 35, 55)};
+    auto fenceButton = Button("Electric Fence",
+        RequestUpgrade{Game::UPGRADE_FENCE, upgradeCell, shownMoney, fenceCost, pendingUpgrades, snapshotMutex, showUpgrade},
+        fenceOpt);
+
+    ButtonOption cancelOpt;
+    cancelOpt.transform = CancelButtonLook{};
+    auto cancelButton = Button("Cancel", CloseDialog{showUpgrade}, cancelOpt);
+
+    // Maybe() hides the choices that don't belong to the clicked item from events too,
+    // so a hidden button can never be clicked or focused
+    auto upgradeDialog = Renderer(
+        Container::Vertical({
+            Container::Horizontal({Maybe(sniperButton, &upgradingTurret), Maybe(lmgButton, &upgradingTurret)}),
+            Maybe(fenceButton, &upgradingChain),
+            cancelButton,
+        }),
+        UpgradeDialogLook{sniperButton, lmgButton, fenceButton, cancelButton, upgradeCell, upgradingTurret, dialogBox});
+    upgradeDialog = CatchEvent(upgradeDialog, UpgradeDialogEvents{showUpgrade, dialogBox});
+
     ButtonOption turretOpt;
     turretOpt.transform = ItemButtonLook{" ▲ TURRET ", " place turret ", placingTurret, shownMoney,
                                          game.getTurretCost(), Color::RGB(255, 140, 40), Color::RGB(60, 30, 10)};
-    auto turretButton = Button("Turret", TogglePlacing{placingTurret, placingChain}, turretOpt);
+    auto turretButton = Button("Turret", TogglePlacing{placingTurret, placingChain, placingBreak}, turretOpt);
 
     ButtonOption chainOpt;
     chainOpt.transform = ItemButtonLook{" ∞ CHAIN ", " place chain ", placingChain, shownMoney,
                                         game.getChainCost(), Color::RGB(120, 220, 255), Color::RGB(10, 35, 55)};
-    auto chainButton = Button("Chain", TogglePlacing{placingChain, placingTurret}, chainOpt);
+    auto chainButton = Button("Chain", TogglePlacing{placingChain, placingTurret, placingBreak}, chainOpt);
 
-    auto buttons = Container::Vertical({turretButton, chainButton});
+    ButtonOption breakOpt;
+    breakOpt.transform = BreakButtonLook{placingBreak};
+    auto breakButton = Button("Break", TogglePlacing{placingBreak, placingTurret, placingChain}, breakOpt);
+
+    auto buttons = Container::Vertical({turretButton, chainButton, breakButton});
 
     auto ui = Renderer(buttons, [&] {
         shared_ptr<const Game> current;
@@ -1158,16 +929,32 @@ int main() {
         preview.kind = placingTurret ? Game::TURRET : placingChain ? Game::CHAIN : Game::SPACE;
         preview.cell = hoverCell;
         preview.affordable = current->canAfford(preview.kind);
+        preview.breaking = placingBreak;
+        if (showUpgrade) preview.upgrading = upgradeCell;
 
         Element status = text(placingTurret ? "Placing: TURRET" : placingChain ? "Placing: CHAIN" : "Placing: OFF") | dim | center;
+        if (placingBreak) {
+            // Show the refund for the hovered item, if the mouse is on one
+            int refund = 0;
+            if (hoverCell.first >= 0)
+                refund = current->refundOf(current->getMaze()[hoverCell.first][hoverCell.second]);
+            if (refund > 0) status = text("Break: +$" + to_string(refund)) | bold | color(Color::RGB(255, 210, 60)) | center;
+            else status = text("Breaking: click an item") | color(Color::RGB(255, 120, 120)) | center;
+        }
         if (!preview.affordable) status = text("Not enough money!") | bold | color(Color::RGB(255, 90, 90)) | center;
-        if (current->isGameOver()) status = text("GAME OVER - core destroyed") | bold | color(Color::RGB(255, 60, 60)) | center;
+        if (current->isGameOver())
+            status = text(current->isInfinite() ? "GAME OVER - reached level " + to_string(current->getLevel() + 1)
+                                                : "GAME OVER - core destroyed") | bold | color(Color::RGB(255, 60, 60)) | center;
         if (current->isWon()) status = text("YOU WIN - all levels cleared!") | bold | color(Color::RGB(90, 255, 120)) | center;
         auto sidePanel = vbox({
             hbox({text("Money: "), text("$" + to_string(shownMoney)) | bold | color(Color::RGB(255, 210, 60))}) | center,
             turretButton->Render(),
             chainButton->Render(),
+            breakButton->Render(),
             status,
+            separator(),
+            playerStatus(current->getPlayer()),
+            infinityScore(*current, highScore),
         });
         return vbox({
             hbox({
@@ -1175,7 +962,7 @@ int main() {
                 text(" "),
                 sidePanel,
             }) | center,
-            text("q: quit   esc / right click: stop placing") | dim | center,
+            text("q: menu   esc / right click: stop placing / breaking   click a turret / chain: upgrade   break: 80% refund") | dim | center,
         }) | center;
     });
 
@@ -1191,33 +978,56 @@ int main() {
             else
                 hoverCell = {-1, -1};
 
-            const bool placing = placingTurret || placingChain;
+            const bool placing = placingTurret || placingChain || placingBreak;
             const bool pressed = e.mouse().motion == Mouse::Pressed;
 
-            // Right click stops placing
+            // Right click stops placing / breaking
             if (placing && pressed && e.mouse().button == Mouse::Right) {
                 placingTurret = false;
                 placingChain = false;
+                placingBreak = false;
                 return true;
             }
 
-            // Click on a wall while placing mode is on: queue a turret / chain there.
-            // Placing mode stays on, so the player can keep building the same item.
+            // Click on a turret / chain while break mode is on: break it right away.
+            // Break mode stays on, so the player can keep breaking items.
+            if (placingBreak && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0) {
+                if (maze[r][c] == Game::TURRET || maze[r][c] == Game::CHAIN)
+                    pendingBreaks.push_back({r, c});
+                return true;
+            }
+
+            // Click on a wall while placing mode is on: order a turret / chain there,
+            // the builder flies over and builds it. Placing mode stays on, so the
+            // player can keep ordering the same item.
             if (placing && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0) {
                 const int kind = placingTurret ? Game::TURRET : Game::CHAIN;
                 if (maze[r][c] == Game::WALL && snapshot->canAfford(kind)) {
-                    if (placingTurret) pendingTurrets.push_back({r, c});
-                    else pendingChains.push_back({r, c});
+                    BuildJob job;
+                    job.kind = kind;
+                    job.cell = {r, c};
+                    pendingOrders.push_back(job);
                 }
                 return true;
             }
+
+            // Click on a plain turret / chain while no mode is on: open the upgrade dialog for it
+            if (!placing && pressed && e.mouse().button == Mouse::Left && hoverCell.first >= 0 &&
+                snapshot->canUpgrade(r, c)) {
+                upgradeCell = {r, c};
+                upgradingTurret = maze[r][c] == Game::TURRET;
+                upgradingChain = !upgradingTurret;
+                showUpgrade = true;
+                return true;
+            }
         }
-        if (e == Event::Escape && (placingTurret || placingChain)) {
+        if (e == Event::Escape && (placingTurret || placingChain || placingBreak)) {
             placingTurret = false;
             placingChain = false;
+            placingBreak = false;
             return true;
         }
-        // Press q or Esc to quit (Ctrl+C also works)
+        // Press q or Esc to go back to the menu (Ctrl+C quits)
         if (e == Event::Character('q') || e == Event::Escape) {
             screen.Exit();
             return true;
@@ -1225,19 +1035,29 @@ int main() {
         return false;
     });
 
+    // The upgrade dialog sits on top of the game; while it is open it gets every event,
+    // so map clicks and 'q' don't reach the game underneath
+    ui = Modal(ui, upgradeDialog, &showUpgrade);
+
     // Game thread: run ticks and publish a new snapshot after each one
     atomic<bool> running = true;
     thread gameThread([&] {
         while (running) {
-            vector<pair<int, int>> toPlace;
-            vector<pair<int, int>> chainsToPlace;
+            vector<BuildJob> orders;
+            vector<pair<int, int>> breaks;
+            vector<UpgradeOrder> upgrades;
             {
                 lock_guard<mutex> lock(snapshotMutex);
-                toPlace.swap(pendingTurrets);
-                chainsToPlace.swap(pendingChains);
+                orders.swap(pendingOrders);
+                breaks.swap(pendingBreaks);
+                upgrades.swap(pendingUpgrades);
             }
-            for (auto [r, c] : toPlace) game.placeTurret(r, c);
-            for (auto [r, c] : chainsToPlace) game.placeChain(r, c);
+            // upgradeItem re-checks money and that the item is still a plain turret / chain
+            for (const UpgradeOrder& u : upgrades) game.upgradeItem(u.cell.first, u.cell.second, u.upgrade);
+            // breakItem re-checks the cell, so a double click can't refund twice
+            for (const pair<int, int>& cell : breaks) game.breakItem(cell.first, cell.second);
+            // orderBuild re-checks money, so rapid clicks can't overspend
+            for (const BuildJob& job : orders) game.orderBuild(job.kind, job.cell.first, job.cell.second);
             game.loop();
             auto next = make_shared<Game>(game);
             {
@@ -1252,5 +1072,25 @@ int main() {
 
     running = false;
     gameThread.join();
+    return game.getLevel() + 1; // the game thread has stopped, so reading `game` is safe
+}
+
+int main() {
+    // Fullscreen interactive screen: redraws at the right size whenever the terminal is resized
+    auto screen = ftxui::ScreenInteractive::Fullscreen();
+
+    int highScore = loadHighScore();
+
+    // Menu -> game -> back to the menu, until the player quits from the menu.
+    // After an infinity game, a better score is written to the high score file.
+    for (int choice = runMenu(screen, highScore); choice != MENU_QUIT; choice = runMenu(screen, highScore)) {
+        const bool infinite = choice == MENU_INFINITY;
+        const int score = runGame(screen, infinite, highScore);
+        if (infinite && score > highScore) {
+            highScore = score;
+            if (!saveHighScore(highScore))
+                cerr << "Could not save the high score to " << HIGHSCORE_FILE << endl;
+        }
+    }
     return 0;
 }
