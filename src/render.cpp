@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <queue>
 
+#include "embedded_images.h"
 #include "raymath.h"
 
 using namespace std;
@@ -80,30 +81,20 @@ void cutOutBackground(Image& img) {
     if (box.width > 0 && box.height > 0) ImageCrop(&img, box);
 }
 
-// Load a picture (core or enemy) from the first folder that has it
+// Load a picture (core or enemy) from the PNG bytes compiled into the executable
 bool loadPictureTexture(const char* file, Texture2D& tex) {
-    const string dirs[] = {
-        string(GetApplicationDirectory()) + "image/",
-#ifdef CORE_IMAGE_DIR
-        string(CORE_IMAGE_DIR) + "/",
-#endif
-        "src/image/",
-        "image/",
-    };
-    for (const string& dir : dirs) {
-        const string path = dir + file;
-        if (!FileExists(path.c_str())) continue;
-        Image img = LoadImage(path.c_str());
-        if (img.data == nullptr) continue;
-        cutOutBackground(img);
-        tex = LoadTextureFromImage(img);
-        UnloadImage(img);
-        // Drawn far smaller than the file: mipmaps keep it smooth
-        GenTextureMipmaps(&tex);
-        SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
-        return true;
-    }
-    return false;
+    int size = 0;
+    const unsigned char* data = findEmbeddedImage(file, size);
+    if (data == nullptr) return false;
+    Image img = LoadImageFromMemory(".png", data, size);
+    if (img.data == nullptr) return false;
+    cutOutBackground(img);
+    tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    // Drawn far smaller than the file: mipmaps keep it smooth
+    GenTextureMipmaps(&tex);
+    SetTextureFilter(tex, TEXTURE_FILTER_TRILINEAR);
+    return true;
 }
 
 // Load the first font file that exists, at a large size with mipmaps so it stays sharp when scaled down
@@ -456,6 +447,21 @@ float Scene::tickFrac(double now) const {
     return Clamp((float)((now - tickStart) / TICK_SECONDS), 0.0f, 1.0f);
 }
 
+// Linear, so an enemy walking a straight corridor moves at one steady speed
+Vector2 Scene::glidePos(const EnemyGlide& g, double now) {
+    const Vector2 to = {(float)g.cell.second, (float)g.cell.first};
+    if (g.duration <= 0.0f) return to;
+    const float k = Clamp((float)((now - g.start) / g.duration), 0.0f, 1.0f);
+    return Vector2Lerp(g.from, to, k);
+}
+
+Vector2 Scene::enemyPos(const Enemy& e, double now) const {
+    const auto it = enemyGlide.find(e.getId());
+    if (it != enemyGlide.end()) return glidePos(it->second, now);
+    const auto p = e.getPos();
+    return {(float)p.second, (float)p.first};
+}
+
 void Scene::update(const shared_ptr<const Game>& latest, double now) {
     if (!latest || latest == cur) return;
     const bool first = !cur;
@@ -467,6 +473,7 @@ void Scene::update(const shared_ptr<const Game>& latest, double now) {
         floaters.clear();
         aimNow.clear();
         aimTarget.clear();
+        enemyGlide.clear();
         if (showBanners) {
             bannerText = cur->isInfinite() ? "INFINITY - LEVEL 1" : "LEVEL 1";
             bannerSub = "defend the core";
@@ -488,14 +495,12 @@ void Scene::onNewTick() {
     if (prev != cur) detectChanges();
 }
 
-// Pair every enemy of `cur` with the one it was in `prev`, so it can glide between cells.
-// Game keeps enemies in order (dead ones are erased, new ones appended), so a forward
-// walk works: each enemy is matched to the closest plausible enemy at or after the last match.
-// Enemies of `prev` that were skipped have died or reached the core.
+// Pair every enemy of `cur` with itself in `prev` (by id), and start a new glide for
+// each one that stepped into another cell this tick.
+// Enemies of `prev` that are gone have died or reached the core.
 void Scene::matchEnemies() {
     const auto& now = cur->getEnemies();
     const auto& before = prev->getEnemies();
-    enemyFrom.assign(now.size(), {0, 0});
     enemyFresh.assign(now.size(), false);
     vector<bool> used(before.size(), prev == cur);
 
@@ -503,21 +508,33 @@ void Scene::matchEnemies() {
     map<int, int> beforeById; // id -> index in `before`
     for (size_t j = 0; j < before.size(); j++) beforeById[before[j].getId()] = (int)j;
 
+    map<int, EnemyGlide> glides; // rebuilt every tick, so enemies that are gone are dropped
     for (size_t i = 0; i < now.size(); i++) {
         const auto p = now[i].getPos();
-        int best = -1;
-        if (prev != cur) {
-            auto it = beforeById.find(now[i].getId());
-            if (it != beforeById.end()) best = it->second;
+        const int id = now[i].getId();
+        const auto it = prev != cur ? beforeById.find(id) : beforeById.end();
+        if (it != beforeById.end()) used[it->second] = true;
+        else enemyFresh[i] = prev != cur;
+
+        EnemyGlide g;
+        g.cell = p;
+        g.from = {(float)p.second, (float)p.first};
+        g.start = tickStart;
+        const auto old = enemyGlide.find(id);
+        if (!enemyFresh[i] && old != enemyGlide.end()) {
+            const auto q = old->second.cell;
+            const int dist = abs(p.first - q.first) + abs(p.second - q.second);
+            if (dist == 0) {
+                g = old->second; // same cell: keep finishing the step already under way
+            } else if (dist == 1) {
+                // Walk on from where it is drawn now (it may still be finishing its last step),
+                // taking as long as the game waits before its next step
+                g.from = glidePos(old->second, tickStart);
+                g.duration = TICK_SECONDS * (float)max(1, now[i].getSpeed());
+            }
+            // Further than one cell (a new game reusing the id): appear there without gliding
         }
-        if (best >= 0) {
-            used[best] = true;
-            const auto q = before[best].getPos();
-            enemyFrom[i] = {(float)q.second, (float)q.first};
-        } else {
-            enemyFresh[i] = prev != cur;
-            enemyFrom[i] = {(float)p.second, (float)p.first};
-        }
+        glides[id] = g;
     }
 
     // Enemies that are gone: next to the core room means they got in, otherwise they were killed
@@ -533,7 +550,7 @@ void Scene::matchEnemies() {
             const int c = q.second + STEP_DC[d];
             if (r >= 0 && r < rowsN && c >= 0 && c < colsN && maze[r][c] == Game::CORE) atCore = true;
         }
-        const Vector2 at = {(float)q.second, (float)q.first};
+        const Vector2 at = enemyPos(before[j], tickStart); // where it was drawn as it went
         if (atCore && cur->getCoreHealth() < prev->getCoreHealth()) {
             burst(at, 10, theme::red, 2.5f, 0.5f, 0.07f, true);
         } else {
@@ -542,6 +559,7 @@ void Scene::matchEnemies() {
             floaters.push_back({{at.x, at.y - 0.3f}, "+$" + to_string(before[j].getReward()), theme::gold, 0.9f, 0.9f});
         }
     }
+    enemyGlide = std::move(glides);
 }
 
 // Every enemy's planned path: step number along it per cell (smallest wins where paths overlap),
@@ -695,7 +713,7 @@ void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double 
     drawItems(L, frac, now);
     drawBuilderUnder(L, frac, now);
     drawEnemies(L, frac, now);
-    drawShots(L, frac);
+    drawShots(L, frac, now);
     drawOrigin(L, now);
     drawBuilder(L, frac, now);
     drawCorePicture(L, now);
@@ -1032,8 +1050,7 @@ void Scene::drawEnemies(const BoardLayout& L, float frac, double now) const {
     for (size_t i = 0; i < es.size(); i++) {
         const auto p = es[i].getPos();
         const int n = countAt[p];
-        const Vector2 to = {(float)p.second, (float)p.first};
-        const Vector2 g = Vector2Lerp(enemyFrom[i], to, e);
+        const Vector2 g = enemyPos(es[i], now);
         Vector2 s = gridToScreen(L, g.y, g.x);
         if (n > 1) {
             const float a = 2.0f * PI_F * slot[i] / n + 0.6f;
@@ -1113,8 +1130,11 @@ void Scene::drawEnemies(const BoardLayout& L, float frac, double now) const {
     }
 }
 
-void Scene::drawShots(const BoardLayout& L, float frac) const {
+void Scene::drawShots(const BoardLayout& L, float frac, double now) const {
     const float cs = L.cell;
+    // Shots land on the enemy where it is drawn, which may still be gliding into the cell that was hit
+    map<pair<int, int>, Vector2> drawnAt; // hit cell -> {col, row} of an enemy in it
+    for (const auto& en : cur->getEnemies()) drawnAt.emplace(en.getPos(), enemyPos(en, now));
     BeginBlendMode(BLEND_ADDITIVE);
     for (const auto& a : cur->getAttacks()) {
         const float k = (a.age + frac) / ATTACK_EFFECT_TICKS;
@@ -1123,7 +1143,9 @@ void Scene::drawShots(const BoardLayout& L, float frac) const {
         const Item* item = cur->itemAt(a.from.first, a.from.second);
         const string name = item ? item->getName() : itemType[0];
         const Vector2 A0 = gridToScreen(L, (float)a.from.first, (float)a.from.second);
-        const Vector2 B = gridToScreen(L, (float)a.to.first, (float)a.to.second);
+        const auto target = drawnAt.find(a.to);
+        const Vector2 B = target != drawnAt.end() ? gridToScreen(L, target->second.y, target->second.x)
+                                                  : gridToScreen(L, (float)a.to.first, (float)a.to.second);
         const Vector2 dir = Vector2Normalize(Vector2Subtract(B, A0));
         const Vector2 A = Vector2Add(A0, Vector2Scale(dir, cs * 0.45f));
 

@@ -136,7 +136,7 @@ struct Floater {
 };
 
 // The animated game board. It keeps the two latest game snapshots and tweens between
-// them, so enemies glide from cell to cell, and it turns snapshot changes (kills,
+// them, so enemies glide smoothly from cell to cell, and it turns snapshot changes (kills,
 // shots, builds, a core hit, a new level) into particles and banners.
 class Scene {
 public:
@@ -155,7 +155,15 @@ private:
     std::shared_ptr<const Game> prev; // the one before it, tweened from
     double tickStart = 0.0;           // when `cur` arrived
 
-    std::vector<Vector2> enemyFrom;   // per enemy of `cur`: where it stood in `prev` ({col, row})
+    // An enemy walks one cell every getSpeed() ticks. It glides there at a steady pace over
+    // that whole time, so it arrives just as its next step starts and never stops in between.
+    struct EnemyGlide {
+        Vector2 from = {0, 0};          // where it was drawn when the step started ({col, row})
+        std::pair<int, int> cell;       // the cell it is walking into (row, col)
+        double start = 0.0;             // when the step started (GetTime())
+        float duration = 0.0f;          // seconds the step takes, 0 = standing still
+    };
+    std::map<int, EnemyGlide> enemyGlide; // enemy id -> its current step
     std::vector<bool> enemyFresh;     // per enemy of `cur`: it has just spawned
     std::vector<Vector2> enemyDir;    // per enemy of `cur`: direction of its next step
     std::vector<std::vector<int>> pathStep; // step number along an enemy path per cell, -1 = none
@@ -177,6 +185,8 @@ private:
     std::mt19937 rng{12345};
 
     float tickFrac(double now) const;
+    static Vector2 glidePos(const EnemyGlide& g, double now); // {col, row} at time `now`
+    Vector2 enemyPos(const Enemy& e, double now) const;      // where an enemy of `cur` is drawn ({col, row})
     void onNewTick();
     void matchEnemies();
     void computePaths();
@@ -194,7 +204,7 @@ private:
     void drawSlowPulses(const BoardLayout& L, float frac) const;
     void drawBuilderUnder(const BoardLayout& L, float frac, double now) const;
     void drawEnemies(const BoardLayout& L, float frac, double now) const;
-    void drawShots(const BoardLayout& L, float frac) const;
+    void drawShots(const BoardLayout& L, float frac, double now) const;
     void drawOrigin(const BoardLayout& L, double now) const;
     void drawBuilder(const BoardLayout& L, float frac, double now) const;
     void drawPreview(const BoardLayout& L, const BuildPreview& preview, double now) const;

@@ -62,7 +62,7 @@ bool Player::update(int tick, BuildJob& done){
     if (!jobs.empty()) {
         const pair<int, int> site = jobs.front().cell;
         if (getPos() != site) {
-            if (flight.empty()) { // new job: plan the whole flight once
+            if (flight.empty()) { // new job: plan the flight
                 flight = planFlight(getPos(), site);
                 flightIdx = 0;
             }
@@ -120,7 +120,6 @@ bool Enemy::isSlowed() const{
     return slowness > 1;
 }
 
-// A slow can only make the enemy slower, never faster than its base speed
 int Enemy::getSpeed() const{
     return isSlowed() ? (int)(speed * slowness / 1.2) : speed;
 }
@@ -164,9 +163,7 @@ vector<int> Turret::pickTargets(const vector<Enemy>& enemies) const{
     return targets;
 }
 
-// Wait out the cooldown, then fire one volley at pickTargets().
-// The cooldown only restarts when something was actually hit,
-// so a turret with no enemy in range is ready the moment one walks in.
+// Wait the cooldown, then fire
 vector<int> Turret::act(vector<Enemy>& enemies){
     if (coolDownLeft > 0) {
         coolDownLeft--;

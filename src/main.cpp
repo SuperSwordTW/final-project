@@ -238,14 +238,63 @@ bool buildButton(Rectangle r, int kind, const string& title, const string& hint,
     else if (kind == Game::CHAIN) drawChainIcon(iconC, 44, itemType[1], time, (int)(time * 10), a);
     else drawBreakIcon(iconC, 44, fade(accent, a));
 
+    // While idle, the hint line says in a few words what the item does
+    string idleHint = "click a wall";
+    if (kind == -1) idleHint = "refund " + to_string(BREAK_REFUND_PERCENT) + "%";
+    else if (kind == Game::TURRET) idleHint = "shoots enemies in range";
+    else if (kind == Game::CHAIN) idleHint = "slows enemies in range";
+
     drawText(title, {r.x + 76, r.y + 13}, 21, fade(theme::textHi, a));
-    drawText(active ? hint : (affordable ? (kind == -1 ? "refund " + to_string(BREAK_REFUND_PERCENT) + "%" : "click a wall")
-                                         : lockedHint),
+    drawText(active ? hint : (affordable ? idleHint : lockedHint),
              {r.x + 76, r.y + 39}, 15, active ? accent : fade(affordable ? theme::textLo : theme::red, a), false);
     if (cost > 0) drawTextRight("$" + to_string(cost), {r.x + r.width - 14, r.y + 36}, 22,
                                 affordable ? theme::gold : fade(theme::red, 0.9f));
     drawKeyBadge({r.x + r.width - 10, r.y + 9}, key, a);
     return ptr.clicked(r);
+}
+
+// Tooltip shown while a Turret / Chain build button is hovered: what the item does,
+// its stats and what it can be upgraded to. It is drawn to the left of `anchor`
+// (the button), over the edge of the board.
+void drawItemTooltip(Rectangle anchor, int kind) {
+    const bool turret = kind == Game::TURRET;
+    const Color accent = turret ? theme::orange : theme::cyan;
+    const string title = turret ? "TURRET" : "CHAIN";
+    vector<string> lines;
+    if (turret) {
+        lines.push_back("Built on a wall, it shoots every");
+        lines.push_back("enemy in range at the same time.");
+        lines.push_back("");
+        lines.push_back("range " + to_string(TURRET_RANGE) + "  |  damage " + to_string(TURRET_DAMAGE) +
+                        "  |  reload " + to_string(TURRET_COOLDOWN) + " tick");
+        lines.push_back("");
+        lines.push_back("Upgrades: Sniper (long range, big");
+        lines.push_back("hits) or LMG (fast bursts).");
+    } else {
+        lines.push_back("Built on a wall, it slows every");
+        lines.push_back("enemy in range. Deals no damage,");
+        lines.push_back("so pair it with turrets.");
+        lines.push_back("");
+        lines.push_back("range " + to_string(CHAIN_RANGE) + "  |  slow " + to_string(CHAIN_SLOW));
+        lines.push_back("");
+        lines.push_back("Upgrade: Electric Fence (stronger");
+        lines.push_back("slow + shocks enemies).");
+    }
+
+    const float pad = 14;
+    const float lineH = 19;
+    float w = measureText(title, 20).x;
+    for (const string& line : lines) w = max(w, measureText(line, 15, false).x);
+    w += 2 * pad;
+    const float h = pad + 26 + lines.size() * lineH + pad - 4;
+    const Rectangle box = {anchor.x - w - 12, anchor.y, w, h};
+    drawPanel(box, {22, 24, 44, 245}, fade(accent, 0.7f), 12);
+    drawText(title, {box.x + pad, box.y + pad - 2}, 20, accent);
+    float y = box.y + pad + 26;
+    for (const string& line : lines) {
+        drawText(line, {box.x + pad, y}, 15, theme::textMid, false);
+        y += lineH;
+    }
 }
 
 // A plain text button (dialog cancel, game over "menu")
@@ -406,12 +455,16 @@ PanelResult drawSidePanel(Rectangle area, const Game& g, const Modes& modes, con
     const float bh = 60;
     const bool room = g.hasItemRoom();
     const string locked = room ? "not enough money" : "item cap reached";
-    res.toggleTurret = buildButton({x, y, w, bh}, Game::TURRET, "Turret", "click walls to build", g.getTurretCost(),
+    const Rectangle turretBtn = {x, y, w, bh};
+    res.toggleTurret = buildButton(turretBtn, Game::TURRET, "Turret", "click walls to build", g.getTurretCost(),
                                    modes.turret, room && g.canAfford(Game::TURRET), locked, "1", anims[0], ptr, dt, time);
     y += bh + 8;
-    res.toggleChain = buildButton({x, y, w, bh}, Game::CHAIN, "Chain", "click walls to build", g.getChainCost(),
+    const Rectangle chainBtn = {x, y, w, bh};
+    res.toggleChain = buildButton(chainBtn, Game::CHAIN, "Chain", "click walls to build", g.getChainCost(),
                                   modes.chain, room && g.canAfford(Game::CHAIN), locked, "2", anims[1], ptr, dt, time);
     y += bh + 8;
+    if (ptr.over(turretBtn)) drawItemTooltip(turretBtn, Game::TURRET);
+    else if (ptr.over(chainBtn)) drawItemTooltip(chainBtn, Game::CHAIN);
     res.toggleBreak = buildButton({x, y, w, bh}, -1, "Break", "click items to remove", 0,
                                   modes.breaking, true, "", "3", anims[2], ptr, dt, time);
     y += bh + 8;
@@ -838,6 +891,7 @@ int runMenu(int highScore) {
     float nextOrder = 0.5f;
     int selected = 0;
     HoverAnim anims[3];
+    bool firstFrame = true;
     const string bestText = highScore > 0 ? "endless levels  -  best: level " + to_string(highScore) : "endless levels  -  no record yet";
 
     while (!WindowShouldClose()) {
@@ -860,10 +914,15 @@ int runMenu(int highScore) {
             nextOrder = 0.8f;
         }
 
-        if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) selected = (selected + 2) % 3;
-        if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) selected = (selected + 1) % 3;
-        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) return selected;
-        if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_ESCAPE)) return MENU_QUIT;
+        // Skip the keyboard on the first frame: the Q / Esc that left a game is still
+        // "pressed" here (raylib only polls input at EndDrawing), and would quit the app.
+        if (!firstFrame) {
+            if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) selected = (selected + 2) % 3;
+            if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) selected = (selected + 1) % 3;
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE)) return selected;
+            if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_ESCAPE)) return MENU_QUIT;
+        }
+        firstFrame = false;
 
         const float W = (float)GetScreenWidth();
         const float H = (float)GetScreenHeight();

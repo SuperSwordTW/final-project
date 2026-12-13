@@ -31,27 +31,25 @@ const int PLAYER_SPEED = 1;  // the player flies one cell every PLAYER_SPEED tic
 const int BUILD_TICKS = 5;   // ticks the player spends building once it reaches the site
 const int PLAYER_TRAIL = 4;  // how many past cells are drawn as a fading trail
 
-// One build order: what to build (Game::TURRET or Game::CHAIN) and on which wall cell
+// One build order: what to build and on which cell
 struct BuildJob {
     int kind = 0;
     std::pair<int, int> cell = {-1, -1};
 };
 
-// Straight flight line from `from` to `to` (Bresenham), one cell per step, diagonals allowed.
-// It never looks at the maze: that is what lets the player fly over (phase through) walls.
+// Straight flight line from `from` to `to` (Bresenham), one cell per step.
 // The returned cells exclude `from` and end with `to`.
 std::vector<std::pair<int, int>> planFlight(std::pair<int, int> from, std::pair<int, int> to);
 
-// The builder: it takes build orders, flies straight to each site (ignoring walls)
-// and builds there. Its whole flight is planned up front and stored, so both the game
-// and the renderer always know where it is going.
+// The builder: takes build orders, flies straight to each site and builds there
+// Flight is planned up front and stored, no recomputation
 class Player : public Character {
 private:
-    std::deque<BuildJob> jobs;                   // queued orders, front = the one being worked on
-    std::vector<std::pair<int, int>> flight;     // planned cells to the current site
-    int flightIdx = 0;                           // next cell of `flight` to fly into
-    int buildProgress = 0;                       // ticks spent building at the current site
-    std::deque<std::pair<int, int>> trail;       // recently visited cells, newest first
+    std::deque<BuildJob> jobs;
+    std::vector<std::pair<int, int>> flight;
+    int flightIdx = 0;
+    int buildProgress = 0;
+    std::deque<std::pair<int, int>> trail;
 
 public:
     Player(int r, int c) : Character(1, r, c, PLAYER_SPEED) {}
@@ -64,15 +62,15 @@ public:
     const std::deque<std::pair<int, int>>& getTrail() const { return trail; }
     int getBuildProgress() const { return buildProgress; }
     bool isFlying() const { return !jobs.empty() && getPos() != jobs.front().cell; }
-    // One tick: plan the flight, fly one cell, or build.
-    // Returns true (and fills `done`) when the front job has just finished building.
+    // One tick: plan the flight, fly one cell, or build
+    // Returns true (and fills `done`) when the front job has just finished building
     bool update(int tick, BuildJob& done);
 };
 
 class Enemy : public Character {
 private:
-    int slowness = 0; // Speed used while slowed, 0 = not slowed
-    int reward;
+    int slowness = 0; // Speed used while slowed, 0 = not slowed, higher = slower
+    int reward;       // Amount of money the player receives when killed
     int spawn = 0;    // index of the corner spawn point it came from (0..3)
     int id = -1;      // unique per game, so the renderer can follow it from one tick to the next
 public:
@@ -112,7 +110,6 @@ public:
     int getRange() const { return attackDist; }
     // A copy of this item (keeping its kind, upgrade and cooldown), used when it is moved
     virtual std::shared_ptr<Item> clone() const = 0;
-    //virtual bool upgrade(); // TODO
 };
 
 // Base turret: every attackCoolDown ticks it hits every enemy in range.
@@ -132,7 +129,7 @@ public:
     std::shared_ptr<Item> clone() const { return std::make_shared<Turret>(*this); }
 };
 
-// Sniper: very long range and a huge single hit, but a slow reload.
+// Sniper: long range and high damage, high cooldown
 // It always aims at the toughest enemy in range (most health left),
 // ties go to the closest one.
 class Sniper : public Turret {
@@ -142,12 +139,12 @@ public:
     std::shared_ptr<Item> clone() const { return std::make_shared<Sniper>(*this); }
 };
 
-// LMG: short range, weak bullets, but it fires a burst of `bullets` every tick.
+// LMG: short range, weak damage, fires a burst of `bullets` every tick.
 // The burst is spread over the closest enemies in range; with fewer enemies than
 // bullets it wraps around, so a lone enemy eats the whole burst.
 class LMG : public Turret {
 private:
-    int bullets; // bullets per volley
+    int bullets; // bullets per shoot
 
 public:
     LMG(std::string name, int r, int c, int attackDist, int damage, int attackCoolDown, int bullets);
@@ -184,44 +181,41 @@ public:
 const int TURRET_RANGE = 3; // Manhattan distance
 const int TURRET_DAMAGE = 1;
 const int TURRET_COOLDOWN = 1; // ticks between shots
-// Sniper upgrade: long range, one big hit on the toughest enemy, slow reload
+// Sniper
 const int SNIPER_RANGE = 6;
 const int SNIPER_DAMAGE = 12;
 const int SNIPER_COOLDOWN = 8;
-// LMG upgrade: short range, a burst of weak bullets every tick
+// LMG
 const int LMG_RANGE = 3;
 const int LMG_DAMAGE = 1;
 const int LMG_COOLDOWN = 1;
 const int LMG_BULLETS = 3;
 const int CHAIN_RANGE = 2; // Manhattan distance
 const int CHAIN_SLOW = 2;
-// Electric Fence upgrade: a stronger slow plus a shock every tick to everyone in range
+// Electric Fence upgrade
 const int FENCE_RANGE = 2;
 const int FENCE_SLOW = 3;
 const int FENCE_DAMAGE = 1;
-// Percentage of an item's cost given back when it is broken
+// Percentage of an item's cost given back when the player breaks it
 const int BREAK_REFUND_PERCENT = 80;
-// No turret / chain may be built within this many cells of an enemy spawn point
-// (counting diagonals, so radius 2 keeps a 5x5 square around each spawn clear)
+// Disable build near enemy spawn
 const int SPAWN_SAFE_RADIUS = 4;
-// After an item is moved, that item can't be moved again for this many ticks (100 ms each).
+// After an item is moved, that item can't be moved again for this many ticks.
 // Every item has its own cooldown, so other items can still be moved.
 const int MOVE_COOLDOWN = 50;
-// Item cap: how many turrets / chains (built or queued) may be on the map at once.
-// It starts at ITEM_CAP_START; each expansion adds ITEM_CAP_STEP slots. The n-th expansion
-// costs n * ITEM_CAP_FEE_STEP (10, 20, ..., 100), up to ITEM_CAP_MAX_EXPANSIONS expansions.
+// Item cap: how many item may be on the map at once.
 const int ITEM_CAP_START = 10;
 const int ITEM_CAP_STEP = 5;
 const int ITEM_CAP_FEE_STEP = 20;
 const int ITEM_CAP_MAX_EXPANSIONS = 20;
 // tick wraps at this value
 const int TICK_CYCLE = 2520;
-// Maze shifting (Origin Shift): how often a shift starts, how many origin moves it makes,
-// and how many ticks pass between two moves (so the shift plays out on screen)
+// Maze shifting: how often a shift starts, how many origin moves it makes,
+// and how many ticks pass between two moves
 const int MAZE_SHIFT_PERIOD = 200;
 const int ORIGIN_SHIFT_STEPS = 30;
 const int ORIGIN_SHIFT_DELAY = 1;
-// How many enemies may reach the core before the game is lost
+
 const int CORE_HEALTH = 15;
 
 // One turret shot, kept for a few ticks so it can be drawn as a fading flash
@@ -260,10 +254,7 @@ const int LEVEL_ENEMIES_COUNT[3] = {15, 30, 60};
 const int LEVEL_SPEED[3] = {7, 6, 5};
 const int LEVEL_HEALTH[3] = {20, 30, 40};
 const int LEVEL_SPAWN_RATE = 20; // ticks between two spawns in the story levels
-// Infinity mode: the first 3 levels match the story, after that every level gets
-// INFINITY_EXTRA_ENEMIES more enemies, INFINITY_HEALTH_GROWTH percent more health
-// and a faster spawn rate (down to INFINITY_MIN_SPAWN_RATE). Enemies never get faster
-// than speed 2, so chains can still slow them.
+// Infinity mode
 const int INFINITY_EXTRA_ENEMIES = 5;
 const int INFINITY_HEALTH_GROWTH = 30; // percent per level
 const int INFINITY_MIN_SPEED = 3;
@@ -273,11 +264,11 @@ class Game {
 private:
     int TURRET_COST = 10;
     int CHAIN_COST = 5;
-    int SNIPER_COST = 15; // upgrade price, paid on top of the turret
-    int LMG_COST = 15;    // upgrade price, paid on top of the turret
-    int FENCE_COST = 12;  // upgrade price, paid on top of the chain
+    int SNIPER_COST = 15; // upgrade price
+    int LMG_COST = 15;    // upgrade price
+    int FENCE_COST = 12;  // upgrade price
     int level = 0;
-    bool infinite = false; // infinity mode: levels never run out
+    bool infinite = false; // infinity mode
 
     const int dr[5] = {0, -1, 1, 0, 0};
     const int dc[5] = {0, 0, 0, -1, 1};
@@ -294,18 +285,18 @@ private:
     std::vector<SlowEffect> slows;       // recent chain pulses, drawn by render()
     std::vector<ShiftEffect> shifts;     // recent maze shifts, drawn by render()
 
-    // Origin Shift: the maze is kept as a tree in which every maze cell (odd coordinates)
-    // points to a neighbouring parent cell; the origin is the root and points nowhere.
+    // Maze spanning tree
     std::vector<std::vector<std::pair<int, int>>> parent; // {-1, -1} for the origin and for non-cells
     std::pair<int, int> origin = {-1, -1};
     int shiftStepsLeft = 0;                // origin moves still to play in the current shift
 
-    Player player;                 // the builder, starts on the core
-    int tick = 0; // Game tick, use to control enemy flow
+    Player player;
+    int tick = 0; // Game tick
     int money = 0;
     int capExpansions = 0; // how many times the item cap was expanded
+
     // Per item cell: ticks until that item may be moved again. Only cells still
-    // cooling down are stored; it is kept by cell (not on the Item) so snapshots stay untouched.
+    // cooling down are stored; it is kept by cell
     std::map<std::pair<int, int>, int> moveCooldowns;
     int spawnedEnemyCnt = 0;
     int nextEnemyId = 0;          // id given to the next enemy that spawns
@@ -373,14 +364,14 @@ public:
     bool canExpandCap() const { return !capMaxed() && money >= capExpandCost(); }
     bool expandCap(); // pay the fee and add ITEM_CAP_STEP slots
     bool breakItem(int r, int c); // remove a turret / chain right away, refunding part of its cost
-    // Move a built turret / chain (upgrades included) to another buildable wall, for free
+    // Move a built item to another buildable wall
     bool moveItem(int fromR, int fromC, int toR, int toC);
     int getMoveCooldown(int r, int c) const; // ticks left for the item on (r, c), 0 = it may move
     int upgradeCostOf(int upgrade) const;
-    bool canUpgrade(int r, int c) const;                // a plain (not yet upgraded) turret or chain stands there
-    bool canUpgradeTo(int r, int c, int upgrade) const; // ... and `upgrade` is one of its upgrades
-    bool upgradeItem(int r, int c, int upgrade);        // turret -> Sniper / LMG, chain -> Electric Fence, paying for it
-    const Item* itemAt(int r, int c) const;        // the item on a cell, nullptr if none
+    bool canUpgrade(int r, int c) const;
+    bool canUpgradeTo(int r, int c, int upgrade) const;
+    bool upgradeItem(int r, int c, int upgrade);        // turret -> Sniper / LMG, chain -> Electric Fence
+    const Item* itemAt(int r, int c) const;        // return the item on a cell, nullptr if none
     int getLevel() const { return level; }
     int getCoreHealth() const { return coreHealth; }
     bool isGameOver() const { return gameOver; }
@@ -388,7 +379,7 @@ public:
     bool nextLevel();
     bool isInfinite() const { return infinite; }
 
-    // Settings of the current level (story table, or scaled up in infinity mode)
+    // Settings of the current level (scaled up in infinity mode)
     int levelSpawnPoints() const; // highest spawn index used: 0..3
     int levelEnemyCount() const;
     int levelSpeed() const;
