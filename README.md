@@ -11,7 +11,9 @@ upgrade them, and move them around as the enemies' paths change.
 | | Mouse and keyboard | Touch |
 |---|---|---|
 | Pick a tool | click Turret / Chain / Break, or keys `1` `2` `3` | tap Turret / Chain / Break |
-| Build or break | click a wall / an item | hold the board (a magnifier shows the cell under your finger), lift to build |
+| Zoom and pan the board | mouse wheel to zoom, drag with the middle button to pan | pinch with two fingers to zoom, drag with two fingers to pan |
+| Back to the whole maze | **Zoom out** | **Zoom out** |
+| Build or break | click a wall / an item | tap a wall / an item (it acts when you lift your finger) |
 | Upgrade or move an item | click it (or drag it onto another wall to move it) | tap it, then pick an upgrade or **Move** |
 | Expand the item cap | `+5` button or key `4` | `+5` button |
 | Stop the tool | right click, `Esc`, or **Cancel** | tap the tool again, or **Cancel** |

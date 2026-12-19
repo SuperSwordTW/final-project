@@ -767,10 +767,10 @@ void Scene::step(float dt) {
 }
 
 // SCENE_ draw
-void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double now, bool showPaths, bool inset) const {
+void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double now, bool showPaths, bool banner) const {
     if (!cur) return;
     BoardLayout L = layout;
-    if (shake > 0.0f && !inset) { // a hit on the core shakes the board
+    if (shake > 0.0f) { // a hit on the core shakes the board
         const float s = shake * shake * L.cell * 0.18f;
         L.maze.x += sinf((float)now * 90.0f) * s;
         L.maze.y += cosf((float)now * 77.0f) * s;
@@ -791,53 +791,7 @@ void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double 
     drawCorePicture(L, now);
     drawPreview(L, preview, now);
     drawParticles(L);
-    if (!inset) drawBanner(L);
-}
-
-// LOUPE_
-void drawBoardLoupe(const Scene& scene, const BoardLayout& L, Vector2 finger, const BuildPreview& preview,
-                    double now, Rectangle bounds) {
-    const shared_ptr<const Game>& g = scene.current();
-    if (!g) return;
-    const float size = 260.0f;    // the loupe is a size x size square
-    const float half = size / 2;
-    const float above = 190.0f;   // distance from the finger up to the loupe's centre
-    const float edge = 8.0f;      // gap kept to the bounds
-    const float zoom = max(2.0f, 60.0f / L.cell); // a cell is drawn about 60 pixels wide
-
-    Vector2 c = {finger.x, finger.y - above};
-    if (c.y - half < bounds.y + edge) {
-        // No room above the finger: put the loupe beside it, on the side with more room
-        c.y = finger.y;
-        const bool right = finger.x + 60.0f + size <= bounds.x + bounds.width - edge;
-        c.x = right ? finger.x + 60.0f + half : finger.x - 60.0f - half;
-    }
-    c.x = Clamp(c.x, bounds.x + half + edge, bounds.x + bounds.width - half - edge);
-    c.y = Clamp(c.y, bounds.y + half + edge, bounds.y + bounds.height - half - edge);
-    const Rectangle box = {c.x - half, c.y - half, size, size};
-
-    // The board scaled up round the finger, so the finger's point sits at the loupe's centre
-    BoardLayout Z;
-    Z.cell = L.cell * zoom;
-    Z.maze = {c.x - (finger.x - L.maze.x) * zoom, c.y - (finger.y - L.maze.y) * zoom,
-              L.maze.width * zoom, L.maze.height * zoom};
-
-    DrawRectangleRounded({box.x + 4, box.y + 10, size, size}, 0.08f, 8, fade(BLACK, 0.45f)); // shadow
-    beginViewScissor(box);
-    DrawRectangleRec(box, theme::bg0);
-    scene.draw(Z, preview, now, true, true);
-    EndScissorMode();
-
-    // A ring round the cell that a lift of the finger acts on
-    const auto& maze = g->getMaze();
-    int r = -1;
-    int col = -1;
-    if (screenToCell(L, finger, (int)maze.size(), (int)maze[0].size(), r, col)) {
-        const Vector2 cc = gridToScreen(Z, (float)r, (float)col);
-        const float ring = Z.cell + 8.0f;
-        DrawRectangleRoundedLinesEx({cc.x - ring / 2, cc.y - ring / 2, ring, ring}, 0.25f, 6, 3.0f, fade(WHITE, 0.95f));
-    }
-    DrawRectangleRoundedLinesEx(box, 0.08f, 8, 3.0f, theme::blueprint);
+    if (banner) drawBanner(L);
 }
 
 void Scene::drawFloor(const BoardLayout& L, const BuildPreview& preview, double now) const {

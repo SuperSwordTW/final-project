@@ -186,20 +186,21 @@ struct Pointer {
     bool leftUp = false; // left button / finger was let go this frame
     bool down = false;   // left button / finger is held
     bool touch = false;  // the player is using a touch screen
+    bool gesture = false; // a second finger joined this touch (pinch zoom): no taps until all are lifted
     bool blocked = false;
     bool hand = false;   // something clickable is under the mouse: show the hand cursor
 
     bool over(Rectangle r) const { return !blocked && CheckCollisionPointRec(pos, r); }
     bool clicked(Rectangle r) {
         bool& act = touch ? leftUp : left;
-        if (!act || !over(r)) return false;
+        if (!act || !over(r) || (touch && gesture)) return false;
         if (touch && !CheckCollisionPointRec(pressPos, r)) return false;
         act = false;
         return true;
     }
     // A click or tap that both started and ended outside r (closes dialogs)
     bool tappedOutside(Rectangle r) const {
-        if (touch) return leftUp && !CheckCollisionPointRec(pos, r) && !CheckCollisionPointRec(pressPos, r);
+        if (touch) return leftUp && !gesture && !CheckCollisionPointRec(pos, r) && !CheckCollisionPointRec(pressPos, r);
         return left && !CheckCollisionPointRec(pos, r);
     }
 };
@@ -208,6 +209,7 @@ struct Pointer {
 struct InputTracker {
     bool touchMode = false;      // the last input came from a finger
     bool fingerWasDown = false;  // a finger was down last frame
+    bool multiTouch = false;     // two fingers have been down since the screen was last clear
     double lastTouch = -100.0;   // GetTime() a finger was last seen
     Vector2 finger = {0, 0};     // last finger position (layout pixels)
     Vector2 pressPos = {0, 0};   // where the current press started
@@ -222,7 +224,12 @@ const double TOUCH_MODE_HOLD = 1.0;
 Pointer readPointer() {
     InputTracker& t = inputTracker;
     const double now = GetTime();
-    const bool finger = GetTouchPointCount() > 0;
+    const int fingers = GetTouchPointCount();
+    const bool finger = fingers > 0;
+    // The gesture flag lasts through the frame the last finger is lifted, so that lift
+    // isn't taken for a tap
+    if (!finger && !t.fingerWasDown) t.multiTouch = false;
+    if (fingers >= 2) t.multiTouch = true;
     const Vector2 mouse = GetMousePosition();
     if (finger) {
         t.touchMode = true;
@@ -253,6 +260,7 @@ Pointer readPointer() {
     }
     t.fingerWasDown = finger;
     p.pressPos = t.pressPos;
+    p.gesture = p.touch && t.multiTouch;
     return p;
 }
 
@@ -537,7 +545,7 @@ PanelResult drawSidePanel(Rectangle area, const Game& g, const Modes& modes, con
     const bool room = g.hasItemRoom();
     const string locked = room ? "not enough money" : "item cap reached";
     const Rectangle turretBtn = {x, y, w, bh};
-    const string buildHint = ptr.touch ? "hold a wall, lift to build" : "click walls to build";
+    const string buildHint = ptr.touch ? "tap walls to build" : "click walls to build";
     res.toggleTurret = buildButton(turretBtn, Game::TURRET, "Turret", buildHint, g.getTurretCost(),
                                    modes.turret, room && g.canAfford(Game::TURRET), locked, "1", anims[0], ptr, dt, time);
     y += bh + 8;
@@ -794,6 +802,128 @@ GameLayout layoutGame(int rows, int cols) {
     return L;
 }
 
+// BOARDCAM_
+// Zoom and pan of the game board. Zoom 1 shows the whole maze (as fitBoard lays it out);
+// zooming in makes the cells bigger, which a finger needs on a phone. `center` is the maze
+// point, in cells (x = column, y = row), shown at the middle of the board area.
+// Touch: two fingers pinch to zoom and drag to pan. Mouse: the wheel zooms round the
+// cursor and dragging with the middle button pans.
+struct BoardCamera {
+    float zoom = 1.0f;
+    Vector2 center = {-1.0f, -1.0f}; // x < 0: not set yet (the middle of the maze)
+    bool pinching = false;
+    int pinchFingers = 0;            // fingers when the pinch (re)started
+    float pinchStartDist = 1.0f;     // distance between the first two fingers then
+    float pinchStartZoom = 1.0f;
+    Vector2 pinchAnchor = {0, 0};    // maze point (cells) under the fingers' midpoint then
+    bool panning = false;            // a middle-button drag is under way
+};
+
+// The most zoomed in: a cell about 60 layout pixels wide
+const float ZOOM_CELL_PIXELS = 60.0f;
+// Wheel zoom per notch
+const float WHEEL_ZOOM_STEP = 1.2f;
+
+float maxBoardZoom(const BoardLayout& base) {
+    return max(1.0f, ZOOM_CELL_PIXELS / base.cell);
+}
+
+Vector2 rectCenter(Rectangle r) {
+    return {r.x + r.width / 2, r.y + r.height / 2};
+}
+
+// One axis of the centre: the middle when the whole maze fits, else kept so the maze
+// (plus a cell of margin) covers the board area
+float clampCenterAxis(float c, float visibleCells, int cells) {
+    if (visibleCells >= cells) return cells / 2.0f;
+    const float margin = 1.0f;
+    return Clamp(c, visibleCells / 2 - margin, cells - visibleCells / 2 + margin);
+}
+
+void clampCamera(BoardCamera& cam, const BoardLayout& base, Rectangle area, int rows, int cols) {
+    cam.zoom = Clamp(cam.zoom, 1.0f, maxBoardZoom(base));
+    if (cam.center.x < 0.0f) cam.center = {cols / 2.0f, rows / 2.0f};
+    const float cell = base.cell * cam.zoom;
+    cam.center.x = clampCenterAxis(cam.center.x, area.width / cell, cols);
+    cam.center.y = clampCenterAxis(cam.center.y, area.height / cell, rows);
+}
+
+// The board as the camera shows it, in place of `base`
+BoardLayout cameraLayout(const BoardCamera& cam, const BoardLayout& base, Rectangle area, int rows, int cols) {
+    BoardLayout z;
+    z.cell = base.cell * cam.zoom;
+    const Vector2 ac = rectCenter(area);
+    z.maze = {ac.x - cam.center.x * z.cell, ac.y - cam.center.y * z.cell, cols * z.cell, rows * z.cell};
+    return z;
+}
+
+// A layout pixel as a maze point, in cells
+Vector2 screenToMaze(const BoardLayout& z, Vector2 p) {
+    return {(p.x - z.maze.x) / z.cell, (p.y - z.maze.y) / z.cell};
+}
+
+// Zoom to `zoom`, keeping the maze point `anchor` (cells) at the layout pixel `at`
+void zoomAround(BoardCamera& cam, const BoardLayout& base, Rectangle area, int rows, int cols,
+                float zoom, Vector2 anchor, Vector2 at) {
+    cam.zoom = Clamp(zoom, 1.0f, maxBoardZoom(base));
+    const float cell = base.cell * cam.zoom;
+    const Vector2 ac = rectCenter(area);
+    cam.center = {anchor.x - (at.x - ac.x) / cell, anchor.y - (at.y - ac.y) / cell};
+    clampCamera(cam, base, area, rows, cols);
+}
+
+// Pinch, wheel and middle-drag input for one frame. `blocked`: a dialog or the end card is up.
+void updateBoardCamera(BoardCamera& cam, const BoardLayout& base, Rectangle area, int rows, int cols,
+                       const Pointer& ptr, bool blocked) {
+    clampCamera(cam, base, area, rows, cols);
+    const BoardLayout z = cameraLayout(cam, base, area, rows, cols);
+
+    // Two fingers: the board point under their midpoint stays under it while the spread
+    // between them scales the zoom. A finger joining or leaving restarts the pinch from here.
+    const int fingers = GetTouchPointCount();
+    if (fingers >= 2 && !blocked) {
+        const Vector2 a = screenToView(GetTouchPosition(0));
+        const Vector2 b = screenToView(GetTouchPosition(1));
+        const Vector2 mid = {(a.x + b.x) / 2, (a.y + b.y) / 2};
+        const float dist = max(Vector2Distance(a, b), 1.0f);
+        if (!cam.pinching && !CheckCollisionPointRec(mid, area)) return; // a pinch starts on the board
+        if (!cam.pinching || cam.pinchFingers != fingers) {
+            cam.pinching = true;
+            cam.pinchFingers = fingers;
+            cam.pinchStartDist = dist;
+            cam.pinchStartZoom = cam.zoom;
+            cam.pinchAnchor = screenToMaze(z, mid);
+        }
+        zoomAround(cam, base, area, rows, cols, cam.pinchStartZoom * dist / cam.pinchStartDist, cam.pinchAnchor, mid);
+        return;
+    }
+    cam.pinching = false;
+    if (ptr.touch) return;
+
+    // Mouse wheel over the board: zoom round the cursor
+    const float wheel = GetMouseWheelMove();
+    if (wheel != 0.0f && !blocked && CheckCollisionPointRec(ptr.pos, area))
+        zoomAround(cam, base, area, rows, cols, cam.zoom * powf(WHEEL_ZOOM_STEP, wheel), screenToMaze(z, ptr.pos), ptr.pos);
+
+    // Middle-button drag: pan
+    if (IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE) && !blocked && CheckCollisionPointRec(ptr.pos, area)) cam.panning = true;
+    if (!IsMouseButtonDown(MOUSE_BUTTON_MIDDLE)) cam.panning = false;
+    if (cam.panning) {
+        const Vector2 d = GetMouseDelta();
+        const float cell = base.cell * cam.zoom * viewScale(); // screen pixels per cell
+        cam.center.x -= d.x / cell;
+        cam.center.y -= d.y / cell;
+        clampCamera(cam, base, area, rows, cols);
+    }
+}
+
+// A hint line under the board, shrunk if it would be wider than `maxWidth`
+void drawHintLine(const string& text, Vector2 center, float maxWidth) {
+    float size = 15.0f;
+    while (size > 10.0f && measureText(text, size, false).x > maxWidth) size -= 0.5f;
+    drawTextCentered(text, center, size, theme::textLo, false);
+}
+
 // While the screen is upright (a phone held portrait), draw only the "turn your device"
 // card. Returns true when it did: the frame is done.
 bool drawPortraitFrame(float time) {
@@ -824,6 +954,8 @@ int runGame(bool infinite, int highScore, bool& quit) {
     HoverAnim endAnim;
     HoverAnim menuAnim;
     HoverAnim cancelAnim;
+    HoverAnim fitAnim;
+    BoardCamera camera;
     float endShown = 0.0f;
     // With a mouse, pressing on an item starts a drag. Letting go on another wall moves it
     // there for free; letting go on the same cell (a plain click) opens the item dialog instead.
@@ -887,11 +1019,18 @@ int runGame(bool infinite, int highScore, bool& quit) {
         gamePtr.blocked = dialog.open || ended;
         if (gamePtr.blocked) gamePtr.left = gamePtr.right = gamePtr.leftUp = false;
 
+        // Zoom / pan, then the board as the camera shows it. The zoomed maze can reach under
+        // the top bar and the panel, so only the board area counts as "on the board".
+        updateBoardCamera(camera, L.board, L.boardArea, rowsN, colsN, gamePtr, gamePtr.blocked);
+        const BoardLayout board = cameraLayout(camera, L.board, L.boardArea, rowsN, colsN);
         pair<int, int> hover = NO_CELL;
         int r = -1, c = -1;
-        if (!gamePtr.blocked && screenToCell(L.board, gamePtr.pos, rowsN, colsN, r, c)) hover = {r, c};
+        if (!gamePtr.blocked && !gamePtr.gesture && CheckCollisionPointRec(gamePtr.pos, L.boardArea) &&
+            screenToCell(board, gamePtr.pos, rowsN, colsN, r, c))
+            hover = {r, c};
         // A touch only acts on the board if it started there (not on a button next to it)
-        const bool pressOnBoard = CheckCollisionPointRec(gamePtr.pressPos, L.board.maze);
+        const bool pressOnBoard = CheckCollisionPointRec(gamePtr.pressPos, L.boardArea) &&
+                                  CheckCollisionPointRec(gamePtr.pressPos, board.maze);
 
         if (gamePtr.right && (modes.any() || picked.first >= 0)) {
             modes.clear();
@@ -902,8 +1041,9 @@ int runGame(bool infinite, int highScore, bool& quit) {
         const bool canDropPicked = picked.first >= 0 && hover.first >= 0 && hover != picked && g->canBuildAt(r, c) &&
                                    g->getMoveCooldown(picked.first, picked.second) == 0;
         if (gamePtr.touch) {
-            // Touch: the finger aims (the loupe shows the cell under it); lifting it acts on that cell
-            if (gamePtr.leftUp && hover.first >= 0 && pressOnBoard) {
+            // Touch: the finger aims (the blueprint shows under it); lifting it acts on that cell.
+            // A pinch (a second finger) cancels the tap.
+            if (gamePtr.leftUp && !gamePtr.gesture && hover.first >= 0 && pressOnBoard) {
                 if (picked.first >= 0) {
                     if (canDropPicked) {
                         session.orderMove(picked, hover);
@@ -990,19 +1130,31 @@ int runGame(bool infinite, int highScore, bool& quit) {
         ClearBackground(theme::bg0);
         beginView();
         drawBackground(time);
-        scene.draw(L.board, preview, now);
+        // The board, cut to its area when zoomed in; the level banner spans the whole board area
+        beginViewScissor(L.boardArea);
+        scene.draw(board, preview, now, true, false);
+        EndScissorMode();
+        scene.drawBanner(L.board);
 
-        // Top bar, with Menu at its right end and, while a tool or a move is on, Cancel next to it
+        // Top bar: Menu at its right end; while a tool or a move is on, Cancel next to it;
+        // while zoomed in, Zoom out next to that
         const float btnH = 38;
         const float btnY = L.topBar.y + L.topBar.height / 2 - btnH / 2;
         const Rectangle menuBtn = {L.topBar.x + L.topBar.width - 110, btnY, 110, btnH};
         const bool cancellable = modes.any() || picked.first >= 0;
         const Rectangle cancelBtn = {menuBtn.x - 12 - 170, btnY, 170, btnH};
-        drawTopBar(L.topBar, *g, time, menuBtn.width + 16 + (cancellable ? cancelBtn.width + 12 : 0.0f));
+        const bool zoomed = camera.zoom > 1.01f;
+        const float fitX = (cancellable ? cancelBtn.x : menuBtn.x) - 12 - 140;
+        const Rectangle fitBtn = {fitX, btnY, 140, btnH};
+        drawTopBar(L.topBar, *g, time, L.topBar.x + L.topBar.width - (zoomed ? fitBtn.x : cancellable ? cancelBtn.x : menuBtn.x) + 16);
         if (textButton(menuBtn, "Menu", theme::textMid, menuAnim, gamePtr, dt)) toMenu = true;
         if (cancellable && textButton(cancelBtn, picked.first >= 0 ? "Cancel move" : "Cancel tool", theme::red, cancelAnim, gamePtr, dt)) {
             modes.clear();
             picked = NO_CELL;
+        }
+        if (zoomed && textButton(fitBtn, "Zoom out", theme::blueprint, fitAnim, gamePtr, dt)) {
+            camera.zoom = 1.0f;
+            camera.center = {-1.0f, -1.0f};
         }
 
         const PanelResult pr = drawSidePanel(L.panel, *g, modes, statusFor(*g, modes, preview, gamePtr.touch, picked.first >= 0),
@@ -1013,16 +1165,12 @@ int runGame(bool infinite, int highScore, bool& quit) {
         if (pr.expandCap) session.orderExpandCap();
         const Vector2 hintAt = {L.boardArea.x + L.boardArea.width / 2, viewHeight() - 18};
         if (gamePtr.touch)
-            drawTextCentered("hold the board to aim, lift to act    tap an item: upgrade / move    tap the tool again or Cancel: stop",
-                             hintAt, 15, theme::textLo, false);
+            drawHintLine("two fingers: zoom / pan    tap a wall to build    tap an item: upgrade / move    tap the tool again or Cancel: stop",
+                         hintAt, L.boardArea.width);
         else
-            drawTextCentered("[1] turret    [2] chain    [3] break    [4] expand cap    click an item: upgrade    drag an item: move (free)    "
-                             "right click / Esc: cancel    Q: menu",
-                             hintAt, 15, theme::textLo, false);
-
-        // The loupe, while a finger is held on the maze
-        if (gamePtr.touch && gamePtr.down && hover.first >= 0 && pressOnBoard)
-            drawBoardLoupe(scene, L.board, gamePtr.pos, preview, now, {0, 0, viewWidth(), viewHeight()});
+            drawHintLine("[1] turret   [2] chain   [3] break   [4] expand cap    click an item: upgrade    drag an item: move    "
+                         "wheel: zoom    middle drag: pan    right click / Esc: cancel    Q: menu",
+                         hintAt, L.boardArea.width);
 
         bool hand = gamePtr.hand;
         if (dialog.open) {

@@ -162,10 +162,12 @@ public:
     void update(const std::shared_ptr<const Game>& latest, double now);
     // Advance particles and other frame-based animation
     void step(float dt);
-    // Draw the board. showPaths draws the enemies' planned paths. inset is for a second,
-    // magnified copy of the board (the touch loupe): no level banner and no screen shake.
+    // Draw the board. showPaths draws the enemies' planned paths. banner = false leaves the
+    // level banner out, to draw it separately with drawBanner (over a zoomed-in board).
     void draw(const BoardLayout& L, const BuildPreview& preview, double now, bool showPaths = true,
-              bool inset = false) const;
+              bool banner = true) const;
+    // The "LEVEL n" banner across the board laid out as L
+    void drawBanner(const BoardLayout& L) const;
     const std::shared_ptr<const Game>& current() const { return cur; }
     void setBanners(bool on) { showBanners = on; } // the menu backdrop turns the level banners off
 
@@ -229,14 +231,6 @@ private:
     void drawBuilder(const BoardLayout& L, float frac, double now) const;
     void drawPreview(const BoardLayout& L, const BuildPreview& preview, double now) const;
     void drawParticles(const BoardLayout& L) const;
-    void drawBanner(const BoardLayout& L) const;
 };
-
-// LOUPE_
-// The magnifier shown while a finger is held on the board: a zoomed copy of the board round
-// the finger, drawn above it (or beside it near the top edge) so the finger doesn't hide the
-// cell it aims at. `bounds` is the area the loupe must stay inside (layout pixels).
-void drawBoardLoupe(const Scene& scene, const BoardLayout& L, Vector2 finger, const BuildPreview& preview,
-                    double now, Rectangle bounds);
 
 #endif // RENDER_H
