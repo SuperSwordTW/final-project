@@ -138,6 +138,85 @@ EM_JS(int, webPrefersTouch, (), {
     }
 });
 
+// Touches are read straight from the browser. raylib 5.5's own touch state is unreliable on
+// the web: Emscripten's GLFW layer also listens to touchmove and writes a stale mouse position
+// into touch point 0 while a finger slides, and a touchcancel leaves a finger "held" forever.
+// Each touch is kept from touchstart until it ends; one that starts and ends between two
+// frames is still reported for one frame, so a quick tap is never lost.
+EM_JS(void, webTouchInstall, (), {
+    if (Module.smTouches) return;
+    var state = {list: []};
+    Module.smTouches = state;
+    var canvas = Module.canvas || document.getElementById("canvas");
+    function findTouch(id) {
+        for (var i = 0; i < state.list.length; i++) {
+            if (state.list[i].id === id) return state.list[i];
+        }
+        return null;
+    }
+    // Position as a fraction of the canvas (0..1)
+    function place(entry, touch) {
+        var rect = canvas.getBoundingClientRect();
+        entry.x = rect.width > 0 ? (touch.clientX - rect.left) / rect.width : 0;
+        entry.y = rect.height > 0 ? (touch.clientY - rect.top) / rect.height : 0;
+    }
+    function onTouchStart(event) {
+        for (var i = 0; i < event.changedTouches.length; i++) {
+            var touch = event.changedTouches[i];
+            var entry = findTouch(touch.identifier);
+            if (!entry) {
+                entry = {id: touch.identifier, x: 0, y: 0, ended: false, seen: false};
+                state.list.push(entry);
+            }
+            entry.ended = false;
+            place(entry, touch);
+        }
+    }
+    function onTouchMove(event) {
+        for (var i = 0; i < event.changedTouches.length; i++) {
+            var entry = findTouch(event.changedTouches[i].identifier);
+            if (entry) place(entry, event.changedTouches[i]);
+        }
+    }
+    function onTouchEnd(event) {
+        for (var i = 0; i < event.changedTouches.length; i++) {
+            var entry = findTouch(event.changedTouches[i].identifier);
+            if (entry) {
+                place(entry, event.changedTouches[i]);
+                entry.ended = true;
+            }
+        }
+    }
+    var options = {passive: false, capture: true};
+    canvas.addEventListener("touchstart", onTouchStart, options);
+    canvas.addEventListener("touchmove", onTouchMove, options);
+    canvas.addEventListener("touchend", onTouchEnd, options);
+    canvas.addEventListener("touchcancel", onTouchEnd, options);
+});
+
+// Writes this frame's touches into `out` as x, y pairs (fractions of the canvas) and returns
+// how many there are, oldest first
+EM_JS(int, webTouchPoll, (float* out, int maxTouches), {
+    var state = Module.smTouches;
+    if (!state) return 0;
+    var kept = [];
+    var count = 0;
+    for (var i = 0; i < state.list.length; i++) {
+        var entry = state.list[i];
+        if (!entry.ended || !entry.seen) {
+            if (count < maxTouches) {
+                HEAPF32[(out >> 2) + count * 2] = entry.x;
+                HEAPF32[(out >> 2) + count * 2 + 1] = entry.y;
+                count++;
+            }
+            entry.seen = true;
+        }
+        if (!entry.ended) kept.push(entry);
+    }
+    state.list = kept;
+    return count;
+});
+
 EM_JS(int, webSaveHighScore, (int score), {
     try {
         window.localStorage.setItem("shiftingMaze.best", String(score));
@@ -205,6 +284,35 @@ struct Pointer {
     }
 };
 
+// The fingers on the screen this frame (screen pixels, like GetTouchPosition), read once a
+// frame by pollTouches()
+const int MAX_TOUCHES = 10;
+struct TouchFrame {
+    int count = 0;
+    Vector2 pos[MAX_TOUCHES];
+};
+TouchFrame touchFrame;
+
+void pollTouches() {
+#ifdef __EMSCRIPTEN__
+    float raw[MAX_TOUCHES * 2];
+    touchFrame.count = webTouchPoll(raw, MAX_TOUCHES);
+    for (int i = 0; i < touchFrame.count; i++)
+        touchFrame.pos[i] = {raw[i * 2] * GetScreenWidth(), raw[i * 2 + 1] * GetScreenHeight()};
+#else
+    touchFrame.count = min(GetTouchPointCount(), MAX_TOUCHES);
+    for (int i = 0; i < touchFrame.count; i++) touchFrame.pos[i] = GetTouchPosition(i);
+#endif
+}
+
+int touchCount() {
+    return touchFrame.count;
+}
+
+Vector2 touchPos(int i) {
+    return touchFrame.pos[i];
+}
+
 // Where touch mode is kept between frames
 struct InputTracker {
     bool touchMode = false;      // the last input came from a finger
@@ -226,13 +334,14 @@ InputTracker inputTracker;
 const double TOUCH_MODE_HOLD = 1.0;
 // A two-finger tap (acts like a right click): both fingers lifted this soon after the first
 // went down, and neither moved further than this (layout pixels)
-const double TWO_FINGER_TAP_TIME = 0.4;
+const double TWO_FINGER_TAP_TIME = 0.5;
 const float TWO_FINGER_TAP_SLOP = 30.0f;
 
 Pointer readPointer() {
     InputTracker& t = inputTracker;
     const double now = GetTime();
-    const int fingers = GetTouchPointCount();
+    pollTouches();
+    const int fingers = touchCount();
     const bool finger = fingers > 0;
     // The gesture flag lasts through the frame the last finger is lifted, so that lift
     // isn't taken for a tap
@@ -243,8 +352,8 @@ Pointer readPointer() {
     }
     if (fingers >= 2) {
         t.multiTouch = true;
-        const Vector2 a = screenToView(GetTouchPosition(0));
-        const Vector2 b = screenToView(GetTouchPosition(1));
+        const Vector2 a = screenToView(touchPos(0));
+        const Vector2 b = screenToView(touchPos(1));
         if (!t.twoFingerStarted) {
             t.twoFingerStarted = true;
             t.twoStart[0] = a;
@@ -267,7 +376,7 @@ Pointer readPointer() {
     Pointer p;
     p.touch = t.touchMode;
     if (p.touch) {
-        if (finger) t.finger = screenToView(GetTouchPosition(0));
+        if (finger) t.finger = screenToView(touchPos(0));
         p.down = finger;
         p.left = finger && !t.fingerWasDown;
         p.leftUp = !finger && t.fingerWasDown;
@@ -909,10 +1018,10 @@ void updateBoardCamera(BoardCamera& cam, const BoardLayout& base, Rectangle area
 
     // Two fingers: the board point under their midpoint stays under it while the spread
     // between them scales the zoom. A finger joining or leaving restarts the pinch from here.
-    const int fingers = GetTouchPointCount();
+    const int fingers = touchCount();
     if (fingers >= 2 && !blocked) {
-        const Vector2 a = screenToView(GetTouchPosition(0));
-        const Vector2 b = screenToView(GetTouchPosition(1));
+        const Vector2 a = screenToView(touchPos(0));
+        const Vector2 b = screenToView(touchPos(1));
         const Vector2 mid = {(a.x + b.x) / 2, (a.y + b.y) / 2};
         const float dist = max(Vector2Distance(a, b), 1.0f);
         if (!cam.pinching && !CheckCollisionPointRec(mid, area)) return; // a pinch starts on the board
@@ -1417,6 +1526,7 @@ int main() {
     SetExitKey(KEY_NULL); // Esc is handled by the game (cancel / back to the menu)
 #ifdef __EMSCRIPTEN__
     inputTracker.touchMode = webPrefersTouch() != 0;
+    webTouchInstall();
 #endif
     loadFonts();
     loadCoreImages();
