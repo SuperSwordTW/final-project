@@ -6,14 +6,19 @@
 #include <cstdint>
 #include <queue>
 
-#include "embedded_images.h"
+#include "embedded_files.h"
 #include "raymath.h"
+#include "rlgl.h"
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/html5.h>
+#endif
 
 using namespace std;
 
 namespace {
 
-const float TICK_SECONDS = 0.1f; // Game::loop() sleeps 100 ms per tick
+const float TICK_SECONDS = 0.1f; // GameSession (main.cpp) ticks the game every 100 ms
 const float PI_F = 3.14159265f;
 const float CORE_HURT_SECONDS = 1.0f; // how long the core shows its hurt picture after a hit
 
@@ -84,7 +89,7 @@ void cutOutBackground(Image& img) {
 // Load a picture (core or enemy) from the PNG bytes compiled into the executable
 bool loadPictureTexture(const char* file, Texture2D& tex) {
     int size = 0;
-    const unsigned char* data = findEmbeddedImage(file, size);
+    const unsigned char* data = findEmbeddedFile(file, size);
     if (data == nullptr) return false;
     Image img = LoadImageFromMemory(".png", data, size);
     if (img.data == nullptr) return false;
@@ -97,19 +102,19 @@ bool loadPictureTexture(const char* file, Texture2D& tex) {
     return true;
 }
 
-// Load the first font file that exists, at a large size with mipmaps so it stays sharp when scaled down
-Font loadFirstFont(const char* const* paths, int count, bool& loaded) {
-    for (int i = 0; i < count; i++) {
-        if (!FileExists(paths[i])) continue;
-        Font f = LoadFontEx(paths[i], 72, nullptr, 0);
-        if (f.texture.id == 0) continue;
-        GenTextureMipmaps(&f.texture);
-        SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR);
-        loaded = true;
-        return f;
-    }
+// Load a font compiled into the executable (src/font), at a large size with mipmaps so it
+// stays sharp when scaled down. Falls back to raylib's default font if it can't be loaded.
+Font loadEmbeddedFont(const char* file, bool& loaded) {
     loaded = false;
-    return GetFontDefault();
+    int size = 0;
+    const unsigned char* data = findEmbeddedFile(file, size);
+    if (data == nullptr) return GetFontDefault();
+    Font f = LoadFontFromMemory(".ttf", data, size, 72, nullptr, 0);
+    if (f.texture.id == 0) return GetFontDefault();
+    GenTextureMipmaps(&f.texture);
+    SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR);
+    loaded = true;
+    return f;
 }
 
 Font pickFont(bool bold) {
@@ -215,22 +220,8 @@ Color fade(Color c, float alpha) {
 
 // FONT_
 void loadFonts() {
-    static const char* const boldPaths[] = {
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    };
-    static const char* const regularPaths[] = {
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    };
-    boldFont = loadFirstFont(boldPaths, 5, boldLoaded);
-    regularFont = loadFirstFont(regularPaths, 5, regularLoaded);
+    boldFont = loadEmbeddedFont("Inter-Bold.ttf", boldLoaded);
+    regularFont = loadEmbeddedFont("Inter-Regular.ttf", regularLoaded);
 }
 
 void unloadFonts() {
@@ -312,10 +303,91 @@ void drawTextRight(const string& s, Vector2 topRight, float size, Color c, bool 
     drawText(s, {topRight.x - m.x, topRight.y}, size, c, bold);
 }
 
+// VIEW_
+namespace {
+float viewScaleNow = 1.0f;
+bool viewPortraitNow = false;
+// Most phones have a devicePixelRatio of 2 to 3; past 2 the extra sharpness isn't worth
+// the fill rate on a weak phone
+const float MAX_DEVICE_PIXEL_RATIO = 2.0f;
+}
+
+void updateView() {
+    float cssW = (float)GetScreenWidth();
+    float cssH = (float)GetScreenHeight();
+    float dpr = 1.0f;
+#ifdef __EMSCRIPTEN__
+    // The page stretches the canvas over the whole browser window (web/shell.html);
+    // give it one pixel per device pixel, so text and lines are sharp on a phone
+    double w = 0.0;
+    double h = 0.0;
+    emscripten_get_element_css_size("#canvas", &w, &h);
+    if (w > 0.0 && h > 0.0) {
+        cssW = (float)w;
+        cssH = (float)h;
+        dpr = min((float)emscripten_get_device_pixel_ratio(), MAX_DEVICE_PIXEL_RATIO);
+        dpr = max(dpr, 1.0f);
+        const int pw = (int)lroundf(cssW * dpr);
+        const int ph = (int)lroundf(cssH * dpr);
+        if (pw != GetScreenWidth() || ph != GetScreenHeight()) SetWindowSize(pw, ph);
+        // The pixel ratio actually used: the canvas may not have taken the exact size
+        dpr = (float)GetScreenWidth() / cssW;
+    }
+#endif
+    viewScaleNow = min(1.0f, min(cssW / VIEW_MIN_W, cssH / VIEW_MIN_H)) * dpr;
+    if (viewScaleNow <= 0.0f) viewScaleNow = 1.0f;
+    viewPortraitNow = cssH > cssW;
+}
+
+float viewWidth() { return GetScreenWidth() / viewScaleNow; }
+float viewHeight() { return GetScreenHeight() / viewScaleNow; }
+float viewScale() { return viewScaleNow; }
+bool viewIsPortrait() { return viewPortraitNow; }
+
+void beginView() {
+    // Not BeginMode2D: it resets the matrix, which would drop raylib's own HighDPI scaling
+    rlPushMatrix();
+    rlScalef(viewScaleNow, viewScaleNow, 1.0f);
+}
+
+void endView() {
+    rlPopMatrix();
+}
+
+Vector2 screenToView(Vector2 p) {
+    return {p.x / viewScaleNow, p.y / viewScaleNow};
+}
+
+void beginViewScissor(Rectangle r) {
+    const float s = viewScaleNow;
+    BeginScissorMode((int)floorf(r.x * s), (int)floorf(r.y * s), (int)ceilf(r.width * s), (int)ceilf(r.height * s));
+}
+
+void drawRotateCard(float time) {
+    const float W = viewWidth();
+    const float H = viewHeight();
+    drawBackground(time);
+    // A phone outline that tips over onto its side, pauses, and stands back up
+    const float cycle = fmodf(time, 3.0f);
+    const float t = Clamp((cycle - 0.6f) / 0.9f, 0.0f, 1.0f);
+    const float ease = t * t * (3.0f - 2.0f * t);
+    const float angle = -90.0f * ease;
+    const Vector2 c = {W / 2, H * 0.40f};
+    const float pw = min(W * 0.28f, 260.0f);
+    const float ph = pw * 1.9f;
+    drawGlow(c, ph * 0.8f, theme::gold, 0.18f);
+    DrawRectanglePro({c.x, c.y, pw, ph}, {pw / 2, ph / 2}, angle, fade(theme::gold, 0.9f));
+    DrawRectanglePro({c.x, c.y, pw - 20, ph - 20}, {(pw - 20) / 2, (ph - 20) / 2}, angle, theme::bg1);
+    const float size = min(W / 10.0f, 64.0f);
+    drawTextCentered("TURN YOUR DEVICE", {W / 2, H * 0.40f + ph * 0.5f + size}, size, theme::textHi);
+    drawTextCentered("Shifting Maze is played in landscape", {W / 2, H * 0.40f + ph * 0.5f + size * 2.0f},
+                     size * 0.55f, theme::textMid, false);
+}
+
 // WIDGET_
 void drawBackground(float time) {
-    const int W = GetScreenWidth();
-    const int H = GetScreenHeight();
+    const int W = (int)ceilf(viewWidth());
+    const int H = (int)ceilf(viewHeight());
     DrawRectangleGradientV(0, 0, W, H, theme::bg1, theme::bg0);
     // Soft coloured light in two corners
     DrawCircleGradient(W / 5, H / 8, W * 0.55f, fade(theme::wallGlow, 0.10f), fade(theme::wallGlow, 0.0f));
@@ -695,10 +767,10 @@ void Scene::step(float dt) {
 }
 
 // SCENE_ draw
-void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double now, bool showPaths) const {
+void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double now, bool showPaths, bool inset) const {
     if (!cur) return;
     BoardLayout L = layout;
-    if (shake > 0.0f) { // a hit on the core shakes the board
+    if (shake > 0.0f && !inset) { // a hit on the core shakes the board
         const float s = shake * shake * L.cell * 0.18f;
         L.maze.x += sinf((float)now * 90.0f) * s;
         L.maze.y += cosf((float)now * 77.0f) * s;
@@ -719,7 +791,53 @@ void Scene::draw(const BoardLayout& layout, const BuildPreview& preview, double 
     drawCorePicture(L, now);
     drawPreview(L, preview, now);
     drawParticles(L);
-    drawBanner(L);
+    if (!inset) drawBanner(L);
+}
+
+// LOUPE_
+void drawBoardLoupe(const Scene& scene, const BoardLayout& L, Vector2 finger, const BuildPreview& preview,
+                    double now, Rectangle bounds) {
+    const shared_ptr<const Game>& g = scene.current();
+    if (!g) return;
+    const float size = 260.0f;    // the loupe is a size x size square
+    const float half = size / 2;
+    const float above = 190.0f;   // distance from the finger up to the loupe's centre
+    const float edge = 8.0f;      // gap kept to the bounds
+    const float zoom = max(2.0f, 60.0f / L.cell); // a cell is drawn about 60 pixels wide
+
+    Vector2 c = {finger.x, finger.y - above};
+    if (c.y - half < bounds.y + edge) {
+        // No room above the finger: put the loupe beside it, on the side with more room
+        c.y = finger.y;
+        const bool right = finger.x + 60.0f + size <= bounds.x + bounds.width - edge;
+        c.x = right ? finger.x + 60.0f + half : finger.x - 60.0f - half;
+    }
+    c.x = Clamp(c.x, bounds.x + half + edge, bounds.x + bounds.width - half - edge);
+    c.y = Clamp(c.y, bounds.y + half + edge, bounds.y + bounds.height - half - edge);
+    const Rectangle box = {c.x - half, c.y - half, size, size};
+
+    // The board scaled up round the finger, so the finger's point sits at the loupe's centre
+    BoardLayout Z;
+    Z.cell = L.cell * zoom;
+    Z.maze = {c.x - (finger.x - L.maze.x) * zoom, c.y - (finger.y - L.maze.y) * zoom,
+              L.maze.width * zoom, L.maze.height * zoom};
+
+    DrawRectangleRounded({box.x + 4, box.y + 10, size, size}, 0.08f, 8, fade(BLACK, 0.45f)); // shadow
+    beginViewScissor(box);
+    DrawRectangleRec(box, theme::bg0);
+    scene.draw(Z, preview, now, true, true);
+    EndScissorMode();
+
+    // A ring round the cell that a lift of the finger acts on
+    const auto& maze = g->getMaze();
+    int r = -1;
+    int col = -1;
+    if (screenToCell(L, finger, (int)maze.size(), (int)maze[0].size(), r, col)) {
+        const Vector2 cc = gridToScreen(Z, (float)r, (float)col);
+        const float ring = Z.cell + 8.0f;
+        DrawRectangleRoundedLinesEx({cc.x - ring / 2, cc.y - ring / 2, ring, ring}, 0.25f, 6, 3.0f, fade(WHITE, 0.95f));
+    }
+    DrawRectangleRoundedLinesEx(box, 0.08f, 8, 3.0f, theme::blueprint);
 }
 
 void Scene::drawFloor(const BoardLayout& L, const BuildPreview& preview, double now) const {

@@ -80,6 +80,24 @@ void drawText(const std::string& s, Vector2 topLeft, float size, Color c, bool b
 void drawTextCentered(const std::string& s, Vector2 center, float size, Color c, bool bold = true);
 void drawTextRight(const std::string& s, Vector2 topRight, float size, Color c, bool bold = true);
 
+// VIEW_
+// The screens are laid out in "layout pixels" and need at least VIEW_MIN_W x VIEW_MIN_H of
+// them. On a smaller screen (a phone, a small window) the whole frame is drawn scaled down to
+// fit, at full resolution so it stays sharp. In a browser the canvas is also sized to the
+// device's real pixels (CSS size x devicePixelRatio).
+const float VIEW_MIN_W = 1100.0f;
+const float VIEW_MIN_H = 760.0f;
+void updateView();              // once per frame, before reading input or drawing
+float viewWidth();              // screen size in layout pixels
+float viewHeight();
+float viewScale();              // screen pixels per layout pixel
+bool viewIsPortrait();          // the screen is taller than wide (a phone held upright)
+void beginView();               // after BeginDrawing: draw in layout pixels from here on
+void endView();                 // before EndDrawing
+Vector2 screenToView(Vector2 p);         // a mouse / touch position in layout pixels
+void beginViewScissor(Rectangle r);      // BeginScissorMode for a rectangle in layout pixels
+void drawRotateCard(float time);         // full screen "turn your device sideways" card
+
 // WIDGET_
 void drawBackground(float time);                                  // full-window gradient and drifting grid
 void drawPanel(Rectangle r, Color fill, Color edge, float radius = 12.0f);
@@ -144,8 +162,10 @@ public:
     void update(const std::shared_ptr<const Game>& latest, double now);
     // Advance particles and other frame-based animation
     void step(float dt);
-    // Draw the board. showPaths draws the enemies' planned paths.
-    void draw(const BoardLayout& L, const BuildPreview& preview, double now, bool showPaths = true) const;
+    // Draw the board. showPaths draws the enemies' planned paths. inset is for a second,
+    // magnified copy of the board (the touch loupe): no level banner and no screen shake.
+    void draw(const BoardLayout& L, const BuildPreview& preview, double now, bool showPaths = true,
+              bool inset = false) const;
     const std::shared_ptr<const Game>& current() const { return cur; }
     void setBanners(bool on) { showBanners = on; } // the menu backdrop turns the level banners off
 
@@ -211,5 +231,12 @@ private:
     void drawParticles(const BoardLayout& L) const;
     void drawBanner(const BoardLayout& L) const;
 };
+
+// LOUPE_
+// The magnifier shown while a finger is held on the board: a zoomed copy of the board round
+// the finger, drawn above it (or beside it near the top edge) so the finger doesn't hide the
+// cell it aims at. `bounds` is the area the loupe must stay inside (layout pixels).
+void drawBoardLoupe(const Scene& scene, const BoardLayout& L, Vector2 finger, const BuildPreview& preview,
+                    double now, Rectangle bounds);
 
 #endif // RENDER_H

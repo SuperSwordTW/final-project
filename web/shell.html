@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#070912">
+<title>Shifting Maze</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23070912'/%3E%3Cpath d='M16 4 28 16 16 28 4 16Z' fill='%23ffcd46'/%3E%3Cpath d='M16 11 21 16 16 21 11 16Z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #070912;
+    overscroll-behavior: none;
+  }
+  /* The game sizes the canvas's pixels itself (updateView in render.cpp): CSS only stretches it over the page */
+  #canvas {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    display: block;
+    border: 0;
+    outline: none;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #loading {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #b0bad6;
+    font: 600 20px system-ui, sans-serif;
+    letter-spacing: 0.08em;
+    pointer-events: none;
+  }
+  #fullscreen {
+    position: fixed;
+    left: 10px;
+    bottom: 10px;
+    padding: 6px 12px;
+    border: 1px solid #30406a;
+    border-radius: 8px;
+    background: rgba(18, 22, 42, 0.85);
+    color: #b0bad6;
+    font: 600 13px system-ui, sans-serif;
+    cursor: pointer;
+    display: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1"></canvas>
+<div id="loading">LOADING SHIFTING MAZE&hellip;</div>
+<button id="fullscreen" type="button">Fullscreen</button>
+<script>
+  var canvas = document.getElementById("canvas");
+  var loading = document.getElementById("loading");
+  var fullscreenButton = document.getElementById("fullscreen");
+
+  function preventDefault(event) {
+    event.preventDefault();
+  }
+  // No right-click menu, long-press menu or page scrolling over the game
+  canvas.addEventListener("contextmenu", preventDefault);
+  document.addEventListener("touchmove", preventDefault, { passive: false });
+
+  function canFullscreen() {
+    var el = document.documentElement;
+    return !!(el.requestFullscreen || el.webkitRequestFullscreen);
+  }
+
+  function lockLandscape() {
+    if (screen.orientation && screen.orientation.lock) {
+      screen.orientation.lock("landscape").catch(function ignore() {});
+    }
+  }
+
+  function enterFullscreen() {
+    var el = document.documentElement;
+    var request = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!request) return;
+    var result = request.call(el);
+    if (result && result.then) result.then(lockLandscape).catch(function ignore() {});
+    else lockLandscape();
+  }
+
+  function updateFullscreenButton() {
+    var full = document.fullscreenElement || document.webkitFullscreenElement;
+    fullscreenButton.style.display = canFullscreen() && !full ? "block" : "none";
+  }
+  fullscreenButton.addEventListener("click", enterFullscreen);
+  document.addEventListener("fullscreenchange", updateFullscreenButton);
+  document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
+
+  function gameStarted() {
+    loading.style.display = "none";
+    updateFullscreenButton();
+    canvas.focus();
+  }
+
+  function showError(text) {
+    loading.textContent = text;
+    loading.style.display = "flex";
+  }
+
+  var Module = {
+    canvas: canvas,
+    onRuntimeInitialized: gameStarted,
+    print: function print(text) { console.log(text); },
+    printErr: function printErr(text) { console.warn(text); },
+    onAbort: function onAbort() { showError("Something went wrong - please reload the page."); }
+  };
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

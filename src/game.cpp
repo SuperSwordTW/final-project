@@ -1,13 +1,11 @@
 #include "game.h"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <queue>
 #include <random>
 #include <stack>
-#include <thread>
 using namespace std;
 
 Character::Character(int health, int x, int y, int speed){
@@ -743,7 +741,7 @@ bool Game::upgradeItem(int r, int c, int upgrade){
     return false;
 }
 
-// Turret attack animation: the game runs on its own thread, so it can't draw directly.
+// Turret attack animation: the game logic doesn't draw, so it can't show the shot itself.
 // Record the shot here; render() draws it (via renderAttackEffect) for a few ticks.
 void Game::animateAttack(const Item& item, const Enemy& target){
     attacks.push_back({item.getPos(), target.getPos(), 0});
@@ -826,10 +824,9 @@ void Game::enemiesReachCore(){
 }
 
 // GAME_
-// One game tick: wait a bit, spawn an enemy every few ticks,
-// then move every enemy one step towards the core.
+// One game tick: spawn an enemy every few ticks, then move every enemy one step
+// towards the core. The caller decides how often to tick (GameSession: every 100 ms).
 void Game::loop(){
-    this_thread::sleep_for(chrono::milliseconds(100));
     if (gameOver || won) return; // the game is frozen once it is lost or won
     // Count every item's move cooldown down, forgetting the ones that are done
     for (auto it = moveCooldowns.begin(); it != moveCooldowns.end(); ){
