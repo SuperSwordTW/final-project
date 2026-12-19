@@ -182,7 +182,7 @@ struct Pointer {
     Vector2 pos = {0, 0};
     Vector2 pressPos = {0, 0}; // where the current (or just ended) press started
     bool left = false;   // left button / finger went down this frame
-    bool right = false;  // right button went down this frame (no finger equivalent)
+    bool right = false;  // right button went down this frame, or a quick two-finger tap ended
     bool leftUp = false; // left button / finger was let go this frame
     bool down = false;   // left button / finger is held
     bool touch = false;  // the player is using a touch screen
@@ -214,12 +214,20 @@ struct InputTracker {
     Vector2 finger = {0, 0};     // last finger position (layout pixels)
     Vector2 pressPos = {0, 0};   // where the current press started
     Vector2 lastMouse = {0, 0};  // mouse position last frame (screen pixels)
+    double pressTime = 0.0;      // GetTime() the first finger of this touch went down
+    bool twoFingerStarted = false; // the second finger's start positions are recorded
+    Vector2 twoStart[2] = {{0, 0}, {0, 0}}; // where the two fingers were when both were down
+    bool twoMoved = false;       // the two fingers moved too far to count as a tap
 };
 InputTracker inputTracker;
 
 // How long after the last touch a moving mouse switches back from touch mode. Browsers
 // may send a made-up mouse move after a tap, which must not count.
 const double TOUCH_MODE_HOLD = 1.0;
+// A two-finger tap (acts like a right click): both fingers lifted this soon after the first
+// went down, and neither moved further than this (layout pixels)
+const double TWO_FINGER_TAP_TIME = 0.4;
+const float TWO_FINGER_TAP_SLOP = 30.0f;
 
 Pointer readPointer() {
     InputTracker& t = inputTracker;
@@ -228,8 +236,24 @@ Pointer readPointer() {
     const bool finger = fingers > 0;
     // The gesture flag lasts through the frame the last finger is lifted, so that lift
     // isn't taken for a tap
-    if (!finger && !t.fingerWasDown) t.multiTouch = false;
-    if (fingers >= 2) t.multiTouch = true;
+    if (!finger && !t.fingerWasDown) {
+        t.multiTouch = false;
+        t.twoFingerStarted = false;
+        t.twoMoved = false;
+    }
+    if (fingers >= 2) {
+        t.multiTouch = true;
+        const Vector2 a = screenToView(GetTouchPosition(0));
+        const Vector2 b = screenToView(GetTouchPosition(1));
+        if (!t.twoFingerStarted) {
+            t.twoFingerStarted = true;
+            t.twoStart[0] = a;
+            t.twoStart[1] = b;
+        } else if (Vector2Distance(a, t.twoStart[0]) > TWO_FINGER_TAP_SLOP ||
+                   Vector2Distance(b, t.twoStart[1]) > TWO_FINGER_TAP_SLOP) {
+            t.twoMoved = true;
+        }
+    }
     const Vector2 mouse = GetMousePosition();
     if (finger) {
         t.touchMode = true;
@@ -247,7 +271,12 @@ Pointer readPointer() {
         p.down = finger;
         p.left = finger && !t.fingerWasDown;
         p.leftUp = !finger && t.fingerWasDown;
-        if (p.left) t.pressPos = t.finger;
+        if (p.left) {
+            t.pressPos = t.finger;
+            t.pressTime = now;
+        }
+        // A quick two-finger tap that didn't pinch or pan counts as a right click
+        p.right = p.leftUp && t.twoFingerStarted && !t.twoMoved && now - t.pressTime <= TWO_FINGER_TAP_TIME;
         // With no finger on the screen nothing is "hovered": far off-screen
         p.pos = finger || p.leftUp ? t.finger : Vector2{-100000.0f, -100000.0f};
     } else {
@@ -436,7 +465,7 @@ StatusLine statusFor(const Game& g, const Modes& modes, const BuildPreview& prev
     if (modes.chain) return {"Placing chains - " + tapLower + " walls", theme::cyan};
     if (preview.cell.first >= 0 && g.getMoveCooldown(preview.cell.first, preview.cell.second) > 0)
         return {"This item can move in " + moveWait(g, preview.cell), theme::textLo};
-    if (touch) return {"Pick a tool, or tap an item to upgrade / move", theme::textLo};
+    if (touch) return {"Pick a tool, tap an item to upgrade, or drag it to move", theme::textLo};
     return {"Pick a tool, click an item to upgrade, or drag it to move", theme::textLo};
 }
 
@@ -1043,7 +1072,14 @@ int runGame(bool infinite, int highScore, bool& quit) {
         if (gamePtr.touch) {
             // Touch: the finger aims (the blueprint shows under it); lifting it acts on that cell.
             // A pinch (a second finger) cancels the tap.
-            if (gamePtr.leftUp && !gamePtr.gesture && hover.first >= 0 && pressOnBoard) {
+            // Pressing on an item (with no tool or picked-up item) starts a drag, handled below
+            if (gamePtr.left && !gamePtr.gesture && hover.first >= 0 && pressOnBoard && !modes.any() &&
+                picked.first < 0 && isItem(maze[r][c])) {
+                dragFrom = hover;
+                dragged = false;
+                gamePtr.left = false;
+            }
+            if (gamePtr.leftUp && !gamePtr.gesture && hover.first >= 0 && pressOnBoard && dragFrom.first < 0) {
                 if (picked.first >= 0) {
                     if (canDropPicked) {
                         session.orderMove(picked, hover);
@@ -1059,7 +1095,6 @@ int runGame(bool infinite, int highScore, bool& quit) {
                 }
                 gamePtr.leftUp = false;
             }
-            dragFrom = NO_CELL;
         } else if (gamePtr.left && hover.first >= 0) {
             if (picked.first >= 0) {
                 if (canDropPicked) {
@@ -1083,24 +1118,28 @@ int runGame(bool infinite, int highScore, bool& quit) {
             }
         }
 
-        // Dragging an item with the mouse. It is called off by a tool, a right click, a dialog /
-        // end card, or the item disappearing (a tick may have changed the maze).
+        // Dragging an item with the mouse or a finger. It is called off by a tool, a right click,
+        // a dialog / end card, a second finger (pinch), or the item disappearing (a tick may have
+        // changed the maze).
         if (dragFrom.first >= 0) {
             const int kindFrom = maze[dragFrom.first][dragFrom.second];
-            if (gamePtr.blocked || modes.any() || gamePtr.right || !isItem(kindFrom)) {
+            if (gamePtr.blocked || modes.any() || gamePtr.right || gamePtr.gesture || !isItem(kindFrom)) {
                 dragFrom = NO_CELL;
                 gamePtr.right = false;
             } else {
                 if (hover.first >= 0 && hover != dragFrom) dragged = true;
                 if (gamePtr.leftUp) {
                     if (!dragged) {
-                        if (g->canUpgrade(dragFrom.first, dragFrom.second))
+                        // A plain tap always opens the dialog (it has the Move button); a click
+                        // only when there is an upgrade to buy
+                        if (gamePtr.touch || g->canUpgrade(dragFrom.first, dragFrom.second))
                             openItemDialog(dialog, dragFrom, kindFrom == Game::TURRET);
                     } else if (hover.first >= 0 && hover != dragFrom && g->canBuildAt(r, c) &&
                                g->getMoveCooldown(dragFrom.first, dragFrom.second) == 0) {
                         session.orderMove(dragFrom, hover);
                     }
                     dragFrom = NO_CELL;
+                    gamePtr.leftUp = false;
                 } else if (!gamePtr.down) {
                     dragFrom = NO_CELL; // the release happened while the window lost focus
                 }
@@ -1165,7 +1204,7 @@ int runGame(bool infinite, int highScore, bool& quit) {
         if (pr.expandCap) session.orderExpandCap();
         const Vector2 hintAt = {L.boardArea.x + L.boardArea.width / 2, viewHeight() - 18};
         if (gamePtr.touch)
-            drawHintLine("two fingers: zoom / pan    tap a wall to build    tap an item: upgrade / move    tap the tool again or Cancel: stop",
+            drawHintLine("two fingers: zoom / pan    tap a wall to build    tap an item: upgrade    drag an item: move    two-finger tap or Cancel: stop",
                          hintAt, L.boardArea.width);
         else
             drawHintLine("[1] turret   [2] chain   [3] break   [4] expand cap    click an item: upgrade    drag an item: move    "
